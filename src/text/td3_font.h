@@ -8,10 +8,24 @@
 #include <stdint.h>
 
 typedef struct td3_font_system td3_font_system;
+typedef struct td3_font_atlas td3_font_atlas;
 typedef struct td3_font_face td3_font_face;
 
+typedef enum td3_font_id {
+    TD3_FONT_BODY = 0,
+    TD3_FONT_HEADING = 1,
+    TD3_FONT_MONO = 2,
+    TD3_FONT_SCRIPT = 3,
+    TD3_FONT_COUNT = 4
+} td3_font_id;
+
+typedef struct td3_font_set {
+    td3_font_atlas *atlas;
+    td3_font_face *faces[TD3_FONT_COUNT];
+} td3_font_set;
+
 typedef struct td3_glyph_entry {
-    uint32_t glyph_id;
+    uint64_t key;
     bool occupied;
     uint16_t width;
     uint16_t height;
@@ -43,11 +57,27 @@ bool td3_font_find_path(
     size_t out_cap
 );
 
+/* Shared multi-face R8 glyph atlas */
+td3_font_atlas *td3_font_atlas_create(uint32_t atlas_size);
+void td3_font_atlas_destroy(td3_font_atlas *atlas);
+const uint8_t *td3_font_atlas_pixels(const td3_font_atlas *atlas, uint32_t *out_size);
+bool td3_font_atlas_dirty(const td3_font_atlas *atlas);
+void td3_font_atlas_clear_dirty(td3_font_atlas *atlas);
+
+/* Single-face standalone load (owns its own atlas) */
 td3_font_face *td3_font_face_load(
     td3_font_system *sys,
     const char *font_path,
     uint32_t pixel_size,
     uint32_t atlas_size
+);
+/* Shared-atlas face load */
+td3_font_face *td3_font_face_load_into_atlas(
+    td3_font_system *sys,
+    const char *font_path,
+    uint32_t pixel_size,
+    td3_font_atlas *atlas,
+    uint32_t face_id
 );
 void td3_font_face_destroy(td3_font_face *face);
 
@@ -65,5 +95,9 @@ bool td3_font_shape_utf8(
     size_t *out_count,
     float *out_advance_x
 );
+
+/* Convenience font set (body, heading, mono, script sharing one 2048x2048 atlas) */
+bool td3_font_set_init(td3_font_set *set, td3_font_system *sys, uint32_t atlas_size);
+void td3_font_set_destroy(td3_font_set *set);
 
 #endif /* TD3_FONT_H */

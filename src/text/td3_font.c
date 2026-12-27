@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define TD3_GLYPH_MAP_CAP 2048u
+#define TD3_GLYPH_MAP_CAP 8192u
 #define TD3_ATLAS_PAD 1u
 
 struct td3_font_system {
@@ -17,21 +17,25 @@ struct td3_font_system {
     FcConfig *fc;
 };
 
+struct td3_font_atlas {
+    uint32_t size;
+    uint8_t *pixels;
+    uint32_t shelf_x;
+    uint32_t shelf_y;
+    uint32_t shelf_h;
+    bool dirty;
+    td3_glyph_entry *map;
+    size_t map_cap;
+};
+
 struct td3_font_face {
     FT_Face ft_face;
     hb_font_t *hb_font;
     uint32_t pixel_size;
+    uint32_t face_id;
     td3_font_metrics metrics;
-
-    uint32_t atlas_size;
-    uint8_t *atlas_pixels;
-    uint32_t shelf_x;
-    uint32_t shelf_y;
-    uint32_t shelf_h;
-    bool atlas_dirty;
-
-    td3_glyph_entry *map;
-    size_t map_cap;
+    td3_font_atlas *atlas;
+    bool owns_atlas;
 };
 
 td3_font_system *td3_font_system_create(void) {
@@ -99,12 +103,63 @@ bool td3_font_find_path(
     return ok;
 }
 
-static const td3_glyph_entry *atlas_find_or_load(td3_font_face *face, uint32_t glyph_id) {
-    size_t mask = face->map_cap - 1u;
-    size_t idx = ((size_t)glyph_id * 2654435761u) & mask;
+td3_font_atlas *td3_font_atlas_create(uint32_t atlas_size) {
+    if (atlas_size == 0) {
+        atlas_size = 2048u;
+    }
+    td3_font_atlas *atlas = (td3_font_atlas *)td3_calloc(1, sizeof(*atlas));
+    atlas->size = atlas_size;
+    atlas->pixels = (uint8_t *)td3_calloc((size_t)atlas_size * (size_t)atlas_size, 1);
+    atlas->shelf_x = TD3_ATLAS_PAD;
+    atlas->shelf_y = TD3_ATLAS_PAD;
+    atlas->shelf_h = 0;
+    atlas->dirty = true;
+    atlas->map_cap = TD3_GLYPH_MAP_CAP;
+    atlas->map = (td3_glyph_entry *)td3_calloc(atlas->map_cap, sizeof(*atlas->map));
+    return atlas;
+}
 
-    for (size_t i = 0; i < face->map_cap; ++i) {
-        td3_glyph_entry *e = &face->map[(idx + i) & mask];
+void td3_font_atlas_destroy(td3_font_atlas *atlas) {
+    if (!atlas) {
+        return;
+    }
+    td3_free(atlas->pixels);
+    td3_free(atlas->map);
+    td3_free(atlas);
+}
+
+const uint8_t *td3_font_atlas_pixels(const td3_font_atlas *atlas, uint32_t *out_size) {
+    if (out_size) {
+        *out_size = atlas->size;
+    }
+    return atlas->pixels;
+}
+
+bool td3_font_atlas_dirty(const td3_font_atlas *atlas) {
+    return atlas->dirty;
+}
+
+void td3_font_atlas_clear_dirty(td3_font_atlas *atlas) {
+    atlas->dirty = false;
+}
+
+static uint64_t hash_key(uint64_t k) {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    k *= 0xc4ceb9fe1a85ec53ULL;
+    k ^= k >> 33;
+    return k;
+}
+
+static const td3_glyph_entry *atlas_find_or_load(td3_font_face *face, uint32_t glyph_id) {
+    td3_font_atlas *atlas = face->atlas;
+    uint64_t key = ((uint64_t)face->face_id << 32) | (uint64_t)glyph_id;
+    size_t mask = atlas->map_cap - 1u;
+    size_t idx = (size_t)hash_key(key) & mask;
+
+    for (size_t i = 0; i < atlas->map_cap; ++i) {
+        td3_glyph_entry *e = &atlas->map[(idx + i) & mask];
         if (!e->occupied) {
             if (FT_Load_Glyph(face->ft_face, glyph_id, FT_LOAD_RENDER) != 0) {
                 return NULL;
@@ -114,7 +169,7 @@ static const td3_glyph_entry *atlas_find_or_load(td3_font_face *face, uint32_t g
             uint32_t gh = (uint32_t)slot->bitmap.rows;
 
             e->occupied = true;
-            e->glyph_id = glyph_id;
+            e->key = key;
             e->width = (uint16_t)gw;
             e->height = (uint16_t)gh;
             e->bearing_x = (int16_t)slot->bitmap_left;
@@ -125,58 +180,55 @@ static const td3_glyph_entry *atlas_find_or_load(td3_font_face *face, uint32_t g
                 return e;
             }
 
-            if (face->shelf_x + gw + TD3_ATLAS_PAD > face->atlas_size) {
-                face->shelf_x = TD3_ATLAS_PAD;
-                face->shelf_y += face->shelf_h + TD3_ATLAS_PAD;
-                face->shelf_h = 0;
+            if (atlas->shelf_x + gw + TD3_ATLAS_PAD > atlas->size) {
+                atlas->shelf_x = TD3_ATLAS_PAD;
+                atlas->shelf_y += atlas->shelf_h + TD3_ATLAS_PAD;
+                atlas->shelf_h = 0;
             }
-            if (face->shelf_y + gh + TD3_ATLAS_PAD > face->atlas_size) {
-                /* Atlas full: leave empty UVs without crashing */
+            if (atlas->shelf_y + gh + TD3_ATLAS_PAD > atlas->size) {
                 e->u0 = e->v0 = e->u1 = e->v1 = 0.0f;
                 e->width = 0;
                 e->height = 0;
                 return e;
             }
 
-            uint32_t dst_x = face->shelf_x;
-            uint32_t dst_y = face->shelf_y;
+            uint32_t dst_x = atlas->shelf_x;
+            uint32_t dst_y = atlas->shelf_y;
             for (uint32_t row = 0; row < gh; ++row) {
-                uint8_t *dst = face->atlas_pixels + (size_t)(dst_y + row) * face->atlas_size + dst_x;
+                uint8_t *dst = atlas->pixels + (size_t)(dst_y + row) * atlas->size + dst_x;
                 const uint8_t *src = slot->bitmap.buffer + (size_t)row * (size_t)slot->bitmap.pitch;
                 memcpy(dst, src, gw);
             }
 
-            float inv = 1.0f / (float)face->atlas_size;
+            float inv = 1.0f / (float)atlas->size;
             e->u0 = (float)dst_x * inv;
             e->v0 = (float)dst_y * inv;
             e->u1 = (float)(dst_x + gw) * inv;
             e->v1 = (float)(dst_y + gh) * inv;
 
-            face->shelf_x += gw + TD3_ATLAS_PAD;
-            if (gh > face->shelf_h) {
-                face->shelf_h = gh;
+            atlas->shelf_x += gw + TD3_ATLAS_PAD;
+            if (gh > atlas->shelf_h) {
+                atlas->shelf_h = gh;
             }
-            face->atlas_dirty = true;
+            atlas->dirty = true;
             return e;
         }
-        if (e->glyph_id == glyph_id) {
+        if (e->key == key) {
             return e;
         }
     }
     return NULL;
 }
 
-td3_font_face *td3_font_face_load(
+td3_font_face *td3_font_face_load_into_atlas(
     td3_font_system *sys,
     const char *font_path,
     uint32_t pixel_size,
-    uint32_t atlas_size
+    td3_font_atlas *atlas,
+    uint32_t face_id
 ) {
-    if (!sys || !font_path || pixel_size == 0) {
+    if (!sys || !font_path || pixel_size == 0 || !atlas) {
         return NULL;
-    }
-    if (atlas_size == 0) {
-        atlas_size = 1024u;
     }
 
     td3_font_face *face = (td3_font_face *)td3_calloc(1, sizeof(*face));
@@ -198,19 +250,31 @@ td3_font_face *td3_font_face_load(
     }
 
     face->pixel_size = pixel_size;
+    face->face_id = face_id;
     face->metrics.ascender = (float)face->ft_face->size->metrics.ascender / 64.0f;
     face->metrics.descender = (float)face->ft_face->size->metrics.descender / 64.0f;
     face->metrics.line_height = (float)face->ft_face->size->metrics.height / 64.0f;
+    face->atlas = atlas;
+    face->owns_atlas = false;
+    return face;
+}
 
-    face->atlas_size = atlas_size;
-    face->atlas_pixels = (uint8_t *)td3_calloc((size_t)atlas_size * (size_t)atlas_size, 1);
-    face->shelf_x = TD3_ATLAS_PAD;
-    face->shelf_y = TD3_ATLAS_PAD;
-    face->shelf_h = 0;
-    face->atlas_dirty = true;
-
-    face->map_cap = TD3_GLYPH_MAP_CAP;
-    face->map = (td3_glyph_entry *)td3_calloc(face->map_cap, sizeof(*face->map));
+td3_font_face *td3_font_face_load(
+    td3_font_system *sys,
+    const char *font_path,
+    uint32_t pixel_size,
+    uint32_t atlas_size
+) {
+    td3_font_atlas *atlas = td3_font_atlas_create(atlas_size ? atlas_size : 1024u);
+    if (!atlas) {
+        return NULL;
+    }
+    td3_font_face *face = td3_font_face_load_into_atlas(sys, font_path, pixel_size, atlas, 0u);
+    if (!face) {
+        td3_font_atlas_destroy(atlas);
+        return NULL;
+    }
+    face->owns_atlas = true;
     return face;
 }
 
@@ -224,8 +288,9 @@ void td3_font_face_destroy(td3_font_face *face) {
     if (face->ft_face) {
         FT_Done_Face(face->ft_face);
     }
-    td3_free(face->atlas_pixels);
-    td3_free(face->map);
+    if (face->owns_atlas && face->atlas) {
+        td3_font_atlas_destroy(face->atlas);
+    }
     td3_free(face);
 }
 
@@ -234,18 +299,15 @@ td3_font_metrics td3_font_face_metrics(const td3_font_face *face) {
 }
 
 const uint8_t *td3_font_face_atlas_pixels(const td3_font_face *face, uint32_t *out_size) {
-    if (out_size) {
-        *out_size = face->atlas_size;
-    }
-    return face->atlas_pixels;
+    return td3_font_atlas_pixels(face->atlas, out_size);
 }
 
 bool td3_font_face_atlas_dirty(const td3_font_face *face) {
-    return face->atlas_dirty;
+    return td3_font_atlas_dirty(face->atlas);
 }
 
 void td3_font_face_atlas_clear_dirty(td3_font_face *face) {
-    face->atlas_dirty = false;
+    td3_font_atlas_clear_dirty(face->atlas);
 }
 
 bool td3_font_shape_utf8(
@@ -320,4 +382,52 @@ bool td3_font_shape_utf8(
         *out_advance_x = pen_x;
     }
     return true;
+}
+
+bool td3_font_set_init(td3_font_set *set, td3_font_system *sys, uint32_t atlas_size) {
+    memset(set, 0, sizeof(*set));
+    set->atlas = td3_font_atlas_create(atlas_size ? atlas_size : 2048u);
+    if (!set->atlas) {
+        return false;
+    }
+
+    const char *patterns[TD3_FONT_COUNT] = {
+        "sans-serif",
+        "sans-serif:bold",
+        "monospace",
+        "sans-serif"
+    };
+    const uint32_t sizes[TD3_FONT_COUNT] = {22u, 32u, 20u, 15u};
+
+    for (uint32_t i = 0; i < TD3_FONT_COUNT; ++i) {
+        char path[512];
+        if (!td3_font_find_path(sys, patterns[i], path, sizeof(path))) {
+            if (!td3_font_find_path(sys, "sans-serif", path, sizeof(path))) {
+                td3_font_set_destroy(set);
+                return false;
+            }
+        }
+        set->faces[i] = td3_font_face_load_into_atlas(sys, path, sizes[i], set->atlas, i);
+        if (!set->faces[i]) {
+            td3_font_set_destroy(set);
+            return false;
+        }
+    }
+    return true;
+}
+
+void td3_font_set_destroy(td3_font_set *set) {
+    if (!set) {
+        return;
+    }
+    for (uint32_t i = 0; i < TD3_FONT_COUNT; ++i) {
+        if (set->faces[i]) {
+            td3_font_face_destroy(set->faces[i]);
+            set->faces[i] = NULL;
+        }
+    }
+    if (set->atlas) {
+        td3_font_atlas_destroy(set->atlas);
+        set->atlas = NULL;
+    }
 }

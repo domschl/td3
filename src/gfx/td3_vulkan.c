@@ -11,7 +11,8 @@
 #define TD3_MAX_FRAMES_IN_FLIGHT 2u
 #define TD3_MAX_LINE_VERTS       16384u
 #define TD3_MAX_POINT_VERTS      65536u
-#define TD3_MAX_TEXT_VERTS       32768u
+#define TD3_MAX_RECT_VERTS       32768u
+#define TD3_MAX_TEXT_VERTS       131072u
 
 typedef struct td3_buffer {
     VkBuffer buf;
@@ -55,6 +56,8 @@ struct td3_vulkan {
     VkPipelineLayout line_pipe_layout;
     VkPipeline line_pipeline;
     VkPipeline point_pipeline;
+    VkPipeline tri3d_pipeline;
+    VkPipeline tri2d_pipeline;
 
     VkPipelineLayout text_pipe_layout;
     VkPipeline text_pipeline;
@@ -67,6 +70,8 @@ struct td3_vulkan {
 
     td3_buffer line_vb[TD3_MAX_FRAMES_IN_FLIGHT];
     td3_buffer point_vb[TD3_MAX_FRAMES_IN_FLIGHT];
+    td3_buffer rect3d_vb[TD3_MAX_FRAMES_IN_FLIGHT];
+    td3_buffer rect2d_vb[TD3_MAX_FRAMES_IN_FLIGHT];
     td3_buffer text3d_vb[TD3_MAX_FRAMES_IN_FLIGHT];
     td3_buffer text2d_vb[TD3_MAX_FRAMES_IN_FLIGHT];
 
@@ -592,9 +597,9 @@ static bool create_atlas_texture(td3_vulkan *vk, uint32_t atlas_size) {
     return vkCreateSampler(vk->device, &sci, NULL, &vk->atlas_sampler) == VK_SUCCESS;
 }
 
-static bool upload_atlas(td3_vulkan *vk, td3_font_face *font) {
+static bool upload_atlas(td3_vulkan *vk, td3_font_atlas *atlas) {
     uint32_t sz = 0;
-    const uint8_t *pixels = td3_font_face_atlas_pixels(font, &sz);
+    const uint8_t *pixels = td3_font_atlas_pixels(atlas, &sz);
     VkDeviceSize bytes = (VkDeviceSize)sz * (VkDeviceSize)sz;
 
     td3_buffer staging;
@@ -667,7 +672,7 @@ static bool upload_atlas(td3_vulkan *vk, td3_font_face *font) {
 
     vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
     destroy_buffer(vk, &staging);
-    td3_font_face_atlas_clear_dirty(font);
+    td3_font_atlas_clear_dirty(atlas);
     return true;
 }
 
@@ -820,6 +825,27 @@ static bool create_pipelines(td3_vulkan *vk, const char *shader_dir) {
         ok = vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1, &gpci, NULL, &vk->point_pipeline) == VK_SUCCESS;
     }
 
+    VkPipelineInputAssemblyStateCreateInfo ia_tris = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    };
+    VkPipelineDepthStencilStateCreateInfo ds_off = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = VK_FALSE,
+        .depthWriteEnable = VK_FALSE,
+    };
+    VkPipelineDepthStencilStateCreateInfo ds_tri3d = ds_on;
+    ds_tri3d.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    gpci.pInputAssemblyState = &ia_tris;
+    gpci.pDepthStencilState = &ds_tri3d;
+    if (ok) {
+        ok = vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1, &gpci, NULL, &vk->tri3d_pipeline) == VK_SUCCESS;
+    }
+    gpci.pDepthStencilState = &ds_off;
+    if (ok) {
+        ok = vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1, &gpci, NULL, &vk->tri2d_pipeline) == VK_SUCCESS;
+    }
+
     /* Text quads */
     VkPipelineShaderStageCreateInfo tstages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = tvert, .pName = "main"},
@@ -837,15 +863,6 @@ static bool create_pipelines(td3_vulkan *vk, const char *shader_dir) {
         .pVertexBindingDescriptions = &tbind,
         .vertexAttributeDescriptionCount = 3,
         .pVertexAttributeDescriptions = tattrs,
-    };
-    VkPipelineInputAssemblyStateCreateInfo ia_tris = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-    };
-    VkPipelineDepthStencilStateCreateInfo ds_off = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-        .depthTestEnable = VK_FALSE,
-        .depthWriteEnable = VK_FALSE,
     };
     gpci.pStages = tstages;
     gpci.pVertexInputState = &tvi;
@@ -874,7 +891,7 @@ static bool recreate_swapchain(td3_vulkan *vk, td3_wayland *wl) {
     return create_swapchain_and_fbs(vk, fb_w, fb_h);
 }
 
-td3_vulkan *td3_vk_create(td3_wayland *wl, td3_font_face *font, const char *shader_dir) {
+td3_vulkan *td3_vk_create(td3_wayland *wl, td3_font_atlas *atlas, const char *shader_dir) {
     td3_vulkan *vk = (td3_vulkan *)td3_calloc(1, sizeof(*vk));
 
     if (!create_instance(vk)) {
@@ -953,8 +970,8 @@ td3_vulkan *td3_vk_create(td3_wayland *wl, td3_font_face *font, const char *shad
     }
 
     uint32_t atlas_sz = 0;
-    td3_font_face_atlas_pixels(font, &atlas_sz);
-    if (!create_atlas_texture(vk, atlas_sz) || !upload_atlas(vk, font)) {
+    td3_font_atlas_pixels(atlas, &atlas_sz);
+    if (!create_atlas_texture(vk, atlas_sz) || !upload_atlas(vk, atlas)) {
         fprintf(stderr, "td3_vk: atlas setup failed\n");
         td3_vk_destroy(vk);
         return NULL;
@@ -1000,6 +1017,8 @@ td3_vulkan *td3_vk_create(td3_wayland *wl, td3_font_face *font, const char *shad
     for (uint32_t i = 0; i < TD3_MAX_FRAMES_IN_FLIGHT; ++i) {
         if (!create_buffer(vk, TD3_MAX_LINE_VERTS * sizeof(td3_grid_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->line_vb[i]) ||
             !create_buffer(vk, TD3_MAX_POINT_VERTS * sizeof(td3_grid_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->point_vb[i]) ||
+            !create_buffer(vk, TD3_MAX_RECT_VERTS * sizeof(td3_grid_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->rect3d_vb[i]) ||
+            !create_buffer(vk, TD3_MAX_RECT_VERTS * sizeof(td3_grid_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->rect2d_vb[i]) ||
             !create_buffer(vk, TD3_MAX_TEXT_VERTS * sizeof(td3_text_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->text3d_vb[i]) ||
             !create_buffer(vk, TD3_MAX_TEXT_VERTS * sizeof(td3_text_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->text2d_vb[i])) {
             td3_vk_destroy(vk);
@@ -1030,6 +1049,8 @@ void td3_vk_destroy(td3_vulkan *vk) {
             if (vk->img_avail[i]) vkDestroySemaphore(vk->device, vk->img_avail[i], NULL);
             destroy_buffer(vk, &vk->line_vb[i]);
             destroy_buffer(vk, &vk->point_vb[i]);
+            destroy_buffer(vk, &vk->rect3d_vb[i]);
+            destroy_buffer(vk, &vk->rect2d_vb[i]);
             destroy_buffer(vk, &vk->text3d_vb[i]);
             destroy_buffer(vk, &vk->text2d_vb[i]);
         }
@@ -1039,6 +1060,8 @@ void td3_vk_destroy(td3_vulkan *vk) {
         if (vk->atlas_image) vkDestroyImage(vk->device, vk->atlas_image, NULL);
         if (vk->atlas_mem) vkFreeMemory(vk->device, vk->atlas_mem, NULL);
         if (vk->text_pipeline) vkDestroyPipeline(vk->device, vk->text_pipeline, NULL);
+        if (vk->tri2d_pipeline) vkDestroyPipeline(vk->device, vk->tri2d_pipeline, NULL);
+        if (vk->tri3d_pipeline) vkDestroyPipeline(vk->device, vk->tri3d_pipeline, NULL);
         if (vk->point_pipeline) vkDestroyPipeline(vk->device, vk->point_pipeline, NULL);
         if (vk->line_pipeline) vkDestroyPipeline(vk->device, vk->line_pipeline, NULL);
         if (vk->text_pipe_layout) vkDestroyPipelineLayout(vk->device, vk->text_pipe_layout, NULL);
@@ -1054,7 +1077,7 @@ void td3_vk_destroy(td3_vulkan *vk) {
     td3_free(vk);
 }
 
-bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_face *font, const td3_frame_data *frame) {
+bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas, const td3_frame_data *frame) {
     if (td3_wl_consume_resize(wl)) {
         if (!recreate_swapchain(vk, wl)) {
             return false;
@@ -1064,9 +1087,9 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_face *font, c
     uint32_t fi = vk->frame_idx;
     vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
 
-    if (td3_font_face_atlas_dirty(font)) {
+    if (td3_font_atlas_dirty(atlas)) {
         vkDeviceWaitIdle(vk->device);
-        if (!upload_atlas(vk, font)) {
+        if (!upload_atlas(vk, atlas)) {
             return false;
         }
     }
@@ -1085,11 +1108,15 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_face *font, c
     /* Upload dynamic vertex buffers */
     size_t line_n = frame->line_vert_count < TD3_MAX_LINE_VERTS ? frame->line_vert_count : TD3_MAX_LINE_VERTS;
     size_t pt_n = frame->point_vert_count < TD3_MAX_POINT_VERTS ? frame->point_vert_count : TD3_MAX_POINT_VERTS;
+    size_t r3_n = frame->rect3d_vert_count < TD3_MAX_RECT_VERTS ? frame->rect3d_vert_count : TD3_MAX_RECT_VERTS;
+    size_t r2_n = frame->rect2d_vert_count < TD3_MAX_RECT_VERTS ? frame->rect2d_vert_count : TD3_MAX_RECT_VERTS;
     size_t t3_n = frame->text3d_vert_count < TD3_MAX_TEXT_VERTS ? frame->text3d_vert_count : TD3_MAX_TEXT_VERTS;
     size_t t2_n = frame->text2d_vert_count < TD3_MAX_TEXT_VERTS ? frame->text2d_vert_count : TD3_MAX_TEXT_VERTS;
 
     if (line_n > 0) memcpy(vk->line_vb[fi].mapped, frame->line_verts, line_n * sizeof(td3_grid_vertex));
     if (pt_n > 0) memcpy(vk->point_vb[fi].mapped, frame->point_verts, pt_n * sizeof(td3_grid_vertex));
+    if (r3_n > 0) memcpy(vk->rect3d_vb[fi].mapped, frame->rect3d_verts, r3_n * sizeof(td3_grid_vertex));
+    if (r2_n > 0) memcpy(vk->rect2d_vb[fi].mapped, frame->rect2d_verts, r2_n * sizeof(td3_grid_vertex));
     if (t3_n > 0) memcpy(vk->text3d_vb[fi].mapped, frame->text3d_verts, t3_n * sizeof(td3_text_vertex));
     if (t2_n > 0) memcpy(vk->text2d_vb[fi].mapped, frame->text2d_verts, t2_n * sizeof(td3_text_vertex));
 
@@ -1140,12 +1167,26 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_face *font, c
         vkCmdDraw(cmd, (uint32_t)pt_n, 1, 0, 0);
     }
 
+    if (r3_n > 0) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->tri3d_pipeline);
+        vkCmdPushConstants(cmd, vk->line_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(td3_mat4), &frame->view_proj);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vk->rect3d_vb[fi].buf, &zero);
+        vkCmdDraw(cmd, (uint32_t)r3_n, 1, 0, 0);
+    }
+
     if (t3_n > 0) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->text_pipeline);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->text_pipe_layout, 0, 1, &vk->tex_ds, 0, NULL);
         vkCmdPushConstants(cmd, vk->text_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(td3_mat4), &frame->view_proj);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vk->text3d_vb[fi].buf, &zero);
         vkCmdDraw(cmd, (uint32_t)t3_n, 1, 0, 0);
+    }
+
+    if (r2_n > 0) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->tri2d_pipeline);
+        vkCmdPushConstants(cmd, vk->line_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(td3_mat4), &frame->hud_proj);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vk->rect2d_vb[fi].buf, &zero);
+        vkCmdDraw(cmd, (uint32_t)r2_n, 1, 0, 0);
     }
 
     if (t2_n > 0) {

@@ -85,6 +85,16 @@ target_link_libraries(td3_text PUBLIC
     PkgConfig::FONTCONFIG
 )
 
+# Headless document parser & unified VBOX/HBOX/GRID layout library
+add_library(td3_doc STATIC
+    src/doc/td3_math_parse.c
+    src/doc/td3_parse.c
+    src/doc/td3_layout.c
+)
+target_include_directories(td3_doc PUBLIC "${CMAKE_SOURCE_DIR}/src")
+target_compile_options(td3_doc PRIVATE ${TD3_WARNINGS})
+target_link_libraries(td3_doc PUBLIC td3_core td3_text)
+
 # GLSL -> SPIR-V shader compilation
 set(SHADER_OUT_DIR "${CMAKE_BINARY_DIR}/shaders")
 file(MAKE_DIRECTORY "${SHADER_OUT_DIR}")
@@ -125,6 +135,7 @@ target_compile_options(td3 PRIVATE ${TD3_WARNINGS})
 target_link_libraries(td3 PRIVATE
     td3_core
     td3_text
+    td3_doc
     td3_wl_protocols
     PkgConfig::WAYLAND_CLIENT
     PkgConfig::XKBCOMMON
@@ -152,3 +163,15 @@ target_include_directories(test_text PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_
 target_compile_options(test_text PRIVATE ${TD3_WARNINGS})
 target_link_libraries(test_text PRIVATE td3_text)
 add_test(NAME test_text COMMAND test_text)
+
+add_executable(test_parse tests/test_parse.c)
+target_include_directories(test_parse PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(test_parse PRIVATE ${TD3_WARNINGS})
+target_link_libraries(test_parse PRIVATE td3_doc)
+add_test(NAME test_parse COMMAND test_parse)
+
+add_executable(test_layout tests/test_layout.c)
+target_include_directories(test_layout PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(test_layout PRIVATE ${TD3_WARNINGS})
+target_link_libraries(test_layout PRIVATE td3_doc)
+add_test(NAME test_layout COMMAND test_layout)

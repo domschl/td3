@@ -12,6 +12,7 @@ typedef struct td3_wl_input {
     float pan_dx, pan_dy;
     float scroll_dy;
     bool key_w, key_a, key_s, key_d, key_q, key_e;
+    bool toggle_mode;
 } td3_wl_input;
 
 typedef struct td3_wayland td3_wayland;
