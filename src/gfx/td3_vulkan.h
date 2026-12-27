@@ -1,0 +1,47 @@
+#ifndef TD3_VULKAN_H
+#define TD3_VULKAN_H
+
+#include "core/td3_math.h"
+#include "platform/td3_wayland.h"
+#include "text/td3_font.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct td3_grid_vertex {
+    td3_vec3 pos;
+    td3_vec4 color;
+} td3_grid_vertex;
+
+typedef struct td3_text_vertex {
+    td3_vec3 pos;
+    td3_vec2 uv;
+    td3_vec4 color;
+} td3_text_vertex;
+
+typedef struct td3_frame_data {
+    td3_mat4 view_proj;
+    td3_mat4 hud_proj;
+
+    const td3_grid_vertex *line_verts;
+    size_t line_vert_count;
+
+    const td3_grid_vertex *point_verts;
+    size_t point_vert_count;
+
+    const td3_text_vertex *text3d_verts;
+    size_t text3d_vert_count;
+
+    const td3_text_vertex *text2d_verts;
+    size_t text2d_vert_count;
+} td3_frame_data;
+
+typedef struct td3_vulkan td3_vulkan;
+
+td3_vulkan *td3_vk_create(td3_wayland *wl, td3_font_face *font, const char *shader_dir);
+void td3_vk_destroy(td3_vulkan *vk);
+
+bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_face *font, const td3_frame_data *frame);
+
+#endif /* TD3_VULKAN_H */
