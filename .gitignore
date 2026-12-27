@@ -1,0 +1,13 @@
+# Build outputs
+build/
+*.spv
+
+# Local cache & tooling
+.cache/
+compile_commands.json
+
+# Editor swap / temp files
+*.swp
+*.swo
+*~
+.DS_Store
