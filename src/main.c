@@ -296,6 +296,7 @@ static size_t emit_label_2d_screen(
     uint32_t vp_x,
     uint32_t vp_w,
     uint32_t fb_h,
+    float ui_scale,
     bool has_occluder,
     float occ_x0,
     float occ_y0,
@@ -312,14 +313,35 @@ static size_t emit_label_2d_screen(
     float ndc_y = clip.y / clip.w;
     if (ndc_x < -1.05f || ndc_x > 1.05f || ndc_y < -1.05f || ndc_y > 1.05f) return cur_v;
 
-    float sx = (float)vp_x + (ndc_x * 0.5f + 0.5f) * (float)vp_w + 6.0f;
-    float sy = (ndc_y * 0.5f + 0.5f) * (float)fb_h + 4.0f;
-    if (has_occluder && sx >= occ_x0 - 16.0f && sx <= occ_x1 + 16.0f &&
-        sy >= occ_y0 - 16.0f && sy <= occ_y1 + 16.0f) {
+    float sx = (float)vp_x + (ndc_x * 0.5f + 0.5f) * (float)vp_w + 6.0f * ui_scale;
+    float sy = (ndc_y * 0.5f + 0.5f) * (float)fb_h + 4.0f * ui_scale;
+    float pad = 16.0f * ui_scale;
+    if (has_occluder && sx >= occ_x0 - pad && sx <= occ_x1 + pad &&
+        sy >= occ_y0 - pad && sy <= occ_y1 + pad) {
         return cur_v;
     }
     size_t added = emit_hud_text(face, arena, text, sx, sy, color, out + cur_v, max_verts - cur_v);
     return cur_v + added;
+}
+
+static void tree_scroll_to_node(
+    const int32_t *tree_rows,
+    size_t tree_row_count,
+    int32_t node_idx,
+    float row_h,
+    float view_h,
+    float *io_scroll_y
+) {
+    if (!tree_rows || node_idx < 0 || !io_scroll_y) return;
+    for (size_t r = 0; r < tree_row_count; ++r) {
+        if (tree_rows[r] == node_idx) {
+            float ry = (float)r * row_h;
+            if (ry < *io_scroll_y) *io_scroll_y = ry;
+            else if (ry + row_h > *io_scroll_y + view_h) *io_scroll_y = ry + row_h - view_h;
+            if (*io_scroll_y < 0.0f) *io_scroll_y = 0.0f;
+            break;
+        }
+    }
 }
 
 static size_t build_grid_lines(td3_grid_vertex *out, size_t max_verts) {
@@ -747,15 +769,23 @@ int main(int argc, char **argv) {
     td3_region_label subregions[TD3_MAX_SUB_REGIONS];
     size_t region_count = 0;
     size_t subregion_count = 0;
+    td3_file_tree *file_tree = NULL;
+    int32_t *tree_rows = NULL;
     if (corpus) {
         region_count = td3_corpus_compute_regions(corpus, regions, TD3_MAX_REGIONS);
         subregion_count = td3_corpus_compute_subregions(corpus, subregions, TD3_MAX_SUB_REGIONS);
+        file_tree = td3_file_tree_build(corpus);
+        if (file_tree && file_tree->node_count > 0) {
+            tree_rows = (int32_t *)td3_alloc(file_tree->node_count * sizeof(int32_t));
+        }
     }
 
     td3_font_system *font_sys = td3_font_system_create();
     if (!font_sys) {
         fprintf(stderr, "td3: failed to initialize font system\n");
-        td3_embed_destroy(embedder);
+        td3_free(tree_rows);
+    td3_file_tree_destroy(file_tree);
+    td3_embed_destroy(embedder);
         td3_corpus_destroy(corpus);
         return 1;
     }
@@ -764,10 +794,26 @@ int main(int argc, char **argv) {
     if (!td3_font_set_init(&fonts, font_sys, 4096u)) {
         fprintf(stderr, "td3: failed to initialize system font set\n");
         td3_font_system_destroy(font_sys);
-        td3_embed_destroy(embedder);
+        td3_free(tree_rows);
+    td3_file_tree_destroy(file_tree);
+    td3_embed_destroy(embedder);
         td3_corpus_destroy(corpus);
         return 1;
     }
+
+    char ui_sans_path[512] = {0};
+    char ui_mono_path[512] = {0};
+    if (!td3_font_find_path(font_sys, "sans-serif", ui_sans_path, sizeof(ui_sans_path))) {
+        td3_font_find_path(font_sys, "serif", ui_sans_path, sizeof(ui_sans_path));
+    }
+    if (!td3_font_find_path(font_sys, "monospace", ui_mono_path, sizeof(ui_mono_path))) {
+        if (!td3_font_find_path(font_sys, "sans-serif", ui_mono_path, sizeof(ui_mono_path))) {
+            td3_font_find_path(font_sys, "serif", ui_mono_path, sizeof(ui_mono_path));
+        }
+    }
+    td3_font_face *ui_sans_face = NULL;
+    td3_font_face *ui_mono_face = NULL;
+    float cur_ui_scale = 0.0f;
 
     td3_arena single_arena;
     td3_arena_init(&single_arena, 128u * 1024u);
@@ -808,7 +854,9 @@ int main(int argc, char **argv) {
         td3_font_set_destroy(&fonts);
         td3_font_system_destroy(font_sys);
         td3_free(single_buf);
-        td3_embed_destroy(embedder);
+        td3_free(tree_rows);
+    td3_file_tree_destroy(file_tree);
+    td3_embed_destroy(embedder);
         td3_corpus_destroy(corpus);
         return 1;
     }
@@ -821,7 +869,9 @@ int main(int argc, char **argv) {
         td3_font_set_destroy(&fonts);
         td3_font_system_destroy(font_sys);
         td3_free(single_buf);
-        td3_embed_destroy(embedder);
+        td3_free(tree_rows);
+    td3_file_tree_destroy(file_tree);
+    td3_embed_destroy(embedder);
         td3_corpus_destroy(corpus);
         return 1;
     }
@@ -895,6 +945,11 @@ int main(int argc, char **argv) {
     int64_t last_selected_doc = -1;
     float left_scroll_y = 0.0f;
     bool show_region_labels = true;
+    bool tree_open = false;
+    float tree_scroll_y = 0.0f;
+    int32_t active_folder_node = -1;
+    int32_t tree_cursor_node = -1;
+    size_t tree_row_count = 0;
 
     bool search_active = false;
     char search_buf[128] = {0};
@@ -926,14 +981,58 @@ int main(int argc, char **argv) {
 
         uint32_t fb_w = 1, fb_h = 1;
         td3_wl_fb_size(wl, &fb_w, &fb_h);
+        float ui_scale = td3_wl_scale(wl);
+        if (ui_scale < 1.0f) ui_scale = 1.0f;
+        if (ui_scale > 4.0f) ui_scale = 4.0f;
+
+        if (ui_sans_face == NULL || fabsf(ui_scale - cur_ui_scale) > 0.05f) {
+            if (cur_ui_scale > 0.0f) {
+                tree_scroll_y *= (ui_scale / cur_ui_scale);
+            }
+            uint32_t sans_px = (uint32_t)lroundf(15.0f * ui_scale);
+            uint32_t mono_px = (uint32_t)lroundf(16.0f * ui_scale);
+            if (sans_px < 12u) sans_px = 12u;
+            if (sans_px > 64u) sans_px = 64u;
+            if (mono_px < 12u) mono_px = 12u;
+            if (mono_px > 64u) mono_px = 64u;
+            if (ui_sans_face) {
+                td3_font_face_destroy(ui_sans_face);
+                ui_sans_face = NULL;
+            }
+            if (ui_mono_face) {
+                td3_font_face_destroy(ui_mono_face);
+                ui_mono_face = NULL;
+            }
+            if (ui_sans_path[0]) {
+                ui_sans_face = td3_font_face_load_into_atlas(font_sys, ui_sans_path, sans_px, fonts.atlas, UINT32_MAX);
+            }
+            if (ui_mono_path[0]) {
+                ui_mono_face = td3_font_face_load_into_atlas(font_sys, ui_mono_path, mono_px, fonts.atlas, UINT32_MAX);
+            }
+            cur_ui_scale = ui_scale;
+        }
+        td3_font_face *hud_sans = ui_sans_face ? ui_sans_face : fonts.faces[TD3_FONT_SCRIPT];
+        td3_font_face *hud_mono = ui_mono_face ? ui_mono_face : fonts.faces[TD3_FONT_MONO];
+
+        float log_w = (float)fb_w / ui_scale;
+        float hud_h = roundf(42.0f * ui_scale);
+        float tree_top = hud_h + roundf(4.0f * ui_scale);
+        float tree_row_h = roundf(24.0f * ui_scale);
+        float tree_view_h = (float)fb_h - tree_top - roundf(10.0f * ui_scale);
+        if (tree_view_h < tree_row_h) tree_view_h = tree_row_h;
 
         uint32_t split_x = 0;
-        uint32_t right_w = fb_w > 0 ? fb_w : 1u;
+        if (corpus && tree_open && log_w > 640.0f) {
+            float sb_w = ((log_w >= 1600.0f) ? 300.0f : 270.0f) * ui_scale;
+            split_x = (uint32_t)lroundf(sb_w);
+            if (split_x > fb_w / 2u) split_x = fb_w / 2u;
+        }
+        uint32_t right_w = fb_w > split_x ? (fb_w - split_x) : 1u;
         float right_aspect = (float)right_w / (float)fb_h;
 
         td3_wl_input in;
         td3_wl_consume_input(wl, &in);
-        bool over_left = false;
+        bool over_left = (split_x > 0 && in.pointer_fb_x < (float)split_x);
 
         if (search_active) {
             if (in.key_escape) {
@@ -1122,10 +1221,158 @@ int main(int argc, char **argv) {
             if (in.key_l && corpus) {
                 show_region_labels = !show_region_labels;
             }
-            if (in.toggle_mode && !corpus) {
-                single_mode_2d = !single_mode_2d;
+            if (in.toggle_mode) {
+                if (corpus) {
+                    tree_open = !tree_open;
+                    if (tree_open && file_tree && tree_rows) {
+                        int32_t revealed = -1;
+                        if (selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
+                            revealed = td3_file_tree_reveal_doc(file_tree, (int64_t)corpus->nodes[selected_node].doc_idx);
+                        }
+                        tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                        if (revealed >= 0) {
+                            tree_cursor_node = revealed;
+                        } else if (tree_cursor_node < 0 && tree_row_count > 0) {
+                            tree_cursor_node = tree_rows[0];
+                        }
+                        tree_scroll_to_node(tree_rows, tree_row_count, tree_cursor_node,
+                                            tree_row_h, tree_view_h, &tree_scroll_y);
+                    }
+                } else {
+                    single_mode_2d = !single_mode_2d;
+                }
             }
-            if (in.key_enter && corpus && selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
+
+            bool enter_consumed = false;
+            if (corpus && tree_open && file_tree && tree_rows) {
+                tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                if (tree_row_count > 0 && (in.arrow_up_press || in.arrow_down_press ||
+                                           in.arrow_left_press || in.arrow_right_press)) {
+                    size_t cur_row = 0;
+                    bool found_cur = false;
+                    for (size_t r = 0; r < tree_row_count; ++r) {
+                        if (tree_rows[r] == tree_cursor_node) {
+                            cur_row = r;
+                            found_cur = true;
+                            break;
+                        }
+                    }
+                    if (!found_cur) {
+                        int64_t sel_doc_k = (selected_node >= 0 && (size_t)selected_node < corpus->node_count)
+                            ? (int64_t)corpus->nodes[selected_node].doc_idx : -1;
+                        for (size_t r = 0; r < tree_row_count; ++r) {
+                            const td3_tree_node *rn = &file_tree->nodes[tree_rows[r]];
+                            if (!rn->is_dir && rn->doc_idx == sel_doc_k) {
+                                cur_row = r;
+                                found_cur = true;
+                                break;
+                            }
+                        }
+                        tree_cursor_node = tree_rows[cur_row];
+                    }
+
+                    if (in.arrow_down_press) {
+                        if (found_cur && cur_row + 1u < tree_row_count) cur_row++;
+                        tree_cursor_node = tree_rows[cur_row];
+                        active_folder_node = file_tree->nodes[tree_cursor_node].is_dir ? tree_cursor_node : -1;
+                        tree_scroll_to_node(tree_rows, tree_row_count, tree_cursor_node,
+                                            tree_row_h, tree_view_h, &tree_scroll_y);
+                    } else if (in.arrow_up_press) {
+                        if (found_cur && cur_row > 0u) cur_row--;
+                        tree_cursor_node = tree_rows[cur_row];
+                        active_folder_node = file_tree->nodes[tree_cursor_node].is_dir ? tree_cursor_node : -1;
+                        tree_scroll_to_node(tree_rows, tree_row_count, tree_cursor_node,
+                                            tree_row_h, tree_view_h, &tree_scroll_y);
+                    } else if (in.arrow_right_press) {
+                        td3_tree_node *tn = &file_tree->nodes[tree_cursor_node];
+                        if (tn->is_dir) {
+                            if (!tn->expanded) {
+                                tn->expanded = true;
+                                active_folder_node = tree_cursor_node;
+                            } else if (tn->first_child >= 0) {
+                                tree_cursor_node = tn->first_child;
+                                active_folder_node = file_tree->nodes[tree_cursor_node].is_dir ? tree_cursor_node : -1;
+                            }
+                            tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                            tree_scroll_to_node(tree_rows, tree_row_count, tree_cursor_node,
+                                                tree_row_h, tree_view_h, &tree_scroll_y);
+                        } else if (tn->doc_idx >= 0 && (size_t)tn->doc_idx < corpus->doc_count) {
+                            active_folder_node = -1;
+                            size_t tnode = corpus->docs[tn->doc_idx].first_chunk;
+                            if (focus_mode && focus_center_node != (int64_t)tnode && prev_vis_count > 0) {
+                                memcpy(swap_from_cards, prev_vis_cards, prev_vis_count * sizeof(card_vis_state));
+                                swap_from_count = prev_vis_count;
+                                swap_t = 0.0f;
+                            }
+                            bool was_focus = focus_mode;
+                            selected_node = (int64_t)tnode;
+                            focus_center_node = (int64_t)tnode;
+                            card_scroll_y = 0.0f;
+                            locked_mode = false;
+                            focus_mode = true;
+                            td3_vec3 tp = corpus->nodes[tnode].pos3d;
+                            if (!was_focus) {
+                                capture_focus_frame(&fly_cam, tp, &focus_fwd, &focus_right, &focus_up);
+                            }
+                            auto_look_at = tp;
+                            auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, 3.5f));
+                            autopilot = true;
+                        }
+                    } else if (in.arrow_left_press) {
+                        td3_tree_node *tn = &file_tree->nodes[tree_cursor_node];
+                        if (tn->is_dir && tn->expanded) {
+                            tn->expanded = false;
+                            active_folder_node = tree_cursor_node;
+                        } else if (tn->parent >= 0) {
+                            tree_cursor_node = tn->parent;
+                            active_folder_node = tree_cursor_node;
+                        }
+                        tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                        tree_scroll_to_node(tree_rows, tree_row_count, tree_cursor_node,
+                                            tree_row_h, tree_view_h, &tree_scroll_y);
+                    }
+                }
+
+                if (in.key_enter && tree_cursor_node >= 0 && (size_t)tree_cursor_node < file_tree->node_count) {
+                    td3_tree_node *tn = &file_tree->nodes[tree_cursor_node];
+                    if (tn->is_dir) {
+                        tn->expanded = !tn->expanded;
+                        active_folder_node = tn->expanded ? tree_cursor_node : -1;
+                        tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                        tree_scroll_to_node(tree_rows, tree_row_count, tree_cursor_node,
+                                            tree_row_h, tree_view_h, &tree_scroll_y);
+                        enter_consumed = true;
+                    } else if (tn->doc_idx >= 0 && (size_t)tn->doc_idx < corpus->doc_count) {
+                        int64_t sel_doc_k = (selected_node >= 0 && (size_t)selected_node < corpus->node_count)
+                            ? (int64_t)corpus->nodes[selected_node].doc_idx : -1;
+                        if (tn->doc_idx != sel_doc_k) {
+                            active_folder_node = -1;
+                            size_t tnode = corpus->docs[tn->doc_idx].first_chunk;
+                            if (focus_mode && focus_center_node != (int64_t)tnode && prev_vis_count > 0) {
+                                memcpy(swap_from_cards, prev_vis_cards, prev_vis_count * sizeof(card_vis_state));
+                                swap_from_count = prev_vis_count;
+                                swap_t = 0.0f;
+                            }
+                            bool was_focus = focus_mode;
+                            selected_node = (int64_t)tnode;
+                            focus_center_node = (int64_t)tnode;
+                            card_scroll_y = 0.0f;
+                            locked_mode = false;
+                            focus_mode = true;
+                            td3_vec3 tp = corpus->nodes[tnode].pos3d;
+                            if (!was_focus) {
+                                capture_focus_frame(&fly_cam, tp, &focus_fwd, &focus_right, &focus_up);
+                            }
+                            auto_look_at = tp;
+                            auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, 3.5f));
+                            autopilot = true;
+                            enter_consumed = true;
+                        }
+                    }
+                }
+            }
+
+            if (!enter_consumed && in.key_enter && corpus && selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
                 if (focus_mode && selected_node == focus_center_node) {
                     locked_mode = true;
                     td3_vec3 tp = corpus->nodes[focus_center_node].pos3d;
@@ -1153,19 +1400,58 @@ int main(int argc, char **argv) {
             }
 
             if (corpus) {
+                if (over_left && file_tree && tree_rows) {
+                    if (in.scroll_dy != 0.0f) {
+                        tree_scroll_y += in.scroll_dy * 38.0f * ui_scale;
+                        if (tree_scroll_y < 0.0f) tree_scroll_y = 0.0f;
+                    }
+                    if (in.click_event && in.click_y >= tree_top) {
+                        int64_t row_i = (int64_t)((in.click_y - tree_top + tree_scroll_y) / tree_row_h);
+                        if (row_i >= 0 && (size_t)row_i < tree_row_count) {
+                            int32_t tn_idx = tree_rows[row_i];
+                            tree_cursor_node = tn_idx;
+                            td3_tree_node *tn = &file_tree->nodes[tn_idx];
+                            if (tn->is_dir) {
+                                tn->expanded = !tn->expanded;
+                                active_folder_node = tn->expanded ? tn_idx : -1;
+                            } else if (tn->doc_idx >= 0 && (size_t)tn->doc_idx < corpus->doc_count) {
+                                active_folder_node = -1;
+                                size_t tnode = corpus->docs[tn->doc_idx].first_chunk;
+                                if (focus_mode && focus_center_node != (int64_t)tnode && prev_vis_count > 0) {
+                                    memcpy(swap_from_cards, prev_vis_cards, prev_vis_count * sizeof(card_vis_state));
+                                    swap_from_count = prev_vis_count;
+                                    swap_t = 0.0f;
+                                }
+                                bool was_focus = focus_mode;
+                                selected_node = (int64_t)tnode;
+                                focus_center_node = (int64_t)tnode;
+                                card_scroll_y = 0.0f;
+                                locked_mode = false;
+                                focus_mode = true;
+                                td3_vec3 tp = corpus->nodes[tnode].pos3d;
+                                if (!was_focus) {
+                                    capture_focus_frame(&fly_cam, tp, &focus_fwd, &focus_right, &focus_up);
+                                }
+                                auto_look_at = tp;
+                                auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, 3.5f));
+                                autopilot = true;
+                            }
+                        }
+                    }
+                }
                 if (locked_mode) {
-                    card_scroll_y += in.scroll_dy * 48.0f;
+                    if (!over_left) card_scroll_y += in.scroll_dy * 48.0f;
                     if (in.key_page_down) card_scroll_y += 620.0f * dt;
                     if (in.key_page_up) card_scroll_y -= 620.0f * dt;
-                    if (!in.key_alt && in.key_s) card_scroll_y += 520.0f * dt;
-                    if (!in.key_alt && in.key_w) card_scroll_y -= 520.0f * dt;
+                    if (!in.key_alt && (in.key_s || (!tree_open && in.arrow_down))) card_scroll_y += 520.0f * dt;
+                    if (!in.key_alt && (in.key_w || (!tree_open && in.arrow_up))) card_scroll_y -= 520.0f * dt;
                     if (card_scroll_y < 0.0f) card_scroll_y = 0.0f;
                 } else {
                     float prox_speed = nearest_dist * 0.70f;
                     if (prox_speed < 0.75f) prox_speed = 0.75f;
                     if (prox_speed > 22.0f) prox_speed = 22.0f;
 
-                    if (in.orbit_dx != 0.0f || in.orbit_dy != 0.0f) {
+                    if (!over_left && (in.orbit_dx != 0.0f || in.orbit_dy != 0.0f)) {
                         autopilot = false;
                         if (in.key_alt && selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
                             td3_fly_camera_orbit_pivot(&fly_cam, corpus->nodes[selected_node].pos3d,
@@ -1174,7 +1460,7 @@ int main(int argc, char **argv) {
                             td3_fly_camera_look(&fly_cam, in.orbit_dx * 0.0038f, -in.orbit_dy * 0.0038f);
                         }
                     }
-                    if (in.pan_dx != 0.0f || in.pan_dy != 0.0f) {
+                    if (!over_left && (in.pan_dx != 0.0f || in.pan_dy != 0.0f)) {
                         autopilot = false;
                         td3_vec3 r_ax, u_ax;
                         td3_fly_camera_basis(&fly_cam, NULL, &r_ax, &u_ax);
@@ -1182,7 +1468,7 @@ int main(int argc, char **argv) {
                         fly_cam.pos = td3_vec3_add(fly_cam.pos, td3_vec3_scale(r_ax, -in.pan_dx * ps));
                         fly_cam.pos = td3_vec3_add(fly_cam.pos, td3_vec3_scale(u_ax, in.pan_dy * ps));
                     }
-                    if (in.scroll_dy != 0.0f) {
+                    if (!over_left && in.scroll_dy != 0.0f) {
                         autopilot = false;
                         float local_x = in.pointer_fb_x - (float)split_x;
                         float ndc_x = (local_x / (float)right_w) * 2.0f - 1.0f;
@@ -1193,8 +1479,12 @@ int main(int argc, char **argv) {
 
                     float boost = in.key_shift ? 3.0f : 1.0f;
                     float accel = prox_speed * boost * 6.5f;
-                    float fwd_in = in.key_alt ? 0.0f : ((in.key_w ? 1.0f : 0.0f) - (in.key_s ? 1.0f : 0.0f));
-                    float rgt_in = in.key_alt ? 0.0f : ((in.key_d ? 1.0f : 0.0f) - (in.key_a ? 1.0f : 0.0f));
+                    bool move_fwd = in.key_w || (!tree_open && in.arrow_up);
+                    bool move_bck = in.key_s || (!tree_open && in.arrow_down);
+                    bool move_rgt = in.key_d || (!tree_open && in.arrow_right);
+                    bool move_lft = in.key_a || (!tree_open && in.arrow_left);
+                    float fwd_in = in.key_alt ? 0.0f : ((move_fwd ? 1.0f : 0.0f) - (move_bck ? 1.0f : 0.0f));
+                    float rgt_in = in.key_alt ? 0.0f : ((move_rgt ? 1.0f : 0.0f) - (move_lft ? 1.0f : 0.0f));
                     float up_in = (in.key_r ? 1.0f : 0.0f) - (in.key_f ? 1.0f : 0.0f);
                     float yaw_in = (in.key_e ? 1.0f : 0.0f) - (in.key_q ? 1.0f : 0.0f);
                     float roll_in = (in.key_c ? 1.0f : 0.0f) - (in.key_z ? 1.0f : 0.0f);
@@ -1357,7 +1647,8 @@ int main(int argc, char **argv) {
                     }
                 }
                 if (best_i < 0) {
-                    float best_d2 = 22.0f * 22.0f;
+                    float pick_r = 22.0f * ui_scale;
+                    float best_d2 = pick_r * pick_r;
                     for (size_t i = 0; i < corpus->node_count; ++i) {
                         td3_vec3 wp = corpus->nodes[i].pos3d;
                         td3_vec4 clip = td3_mat4_mul_vec4(view_proj, (td3_vec4){wp.x, wp.y, wp.z, 1.0f});
@@ -1415,7 +1706,7 @@ int main(int argc, char **argv) {
             int loads_this_frame = 0;
 
             /* Top HUD bar */
-            emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, 0.0f, 0.0f, (float)fb_w, 42.0f,
+            emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, 0.0f, 0.0f, (float)fb_w, hud_h,
                                (td3_vec4){0.04f, 0.05f, 0.07f, 0.96f});
             active_card_valid = false;
             active_card_layout = NULL;
@@ -1480,6 +1771,16 @@ int main(int argc, char **argv) {
                 if (sel_doc_idx != last_selected_doc) {
                     last_selected_doc = sel_doc_idx;
                     left_scroll_y = 0.0f;
+                    if (file_tree && tree_rows) {
+                        int32_t revealed = td3_file_tree_reveal_doc(file_tree, sel_doc_idx);
+                        if (revealed >= 0) {
+                            tree_cursor_node = revealed;
+                        }
+                        if (tree_open && revealed >= 0) {
+                            size_t vc = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                            tree_scroll_to_node(tree_rows, vc, revealed, tree_row_h, tree_view_h, &tree_scroll_y);
+                        }
+                    }
                 }
 
                 /* k-NN semantic neighbors (for Focus mode use focus_center_node) */
@@ -1975,7 +2276,100 @@ int main(int argc, char **argv) {
                 (void)card_shown_sel;
             }
 
+            /* Left-pane folder/file tree sidebar */
+            if (split_x > 0 && file_tree && tree_rows) {
+                float div_w = fmaxf(1.0f, roundf(ui_scale));
+                float pad_row = roundf(4.0f * ui_scale);
+                float accent_w = fmaxf(2.0f, roundf(3.0f * ui_scale));
+                float dot_sz = roundf(6.0f * ui_scale);
+                float dot_y_off = roundf((tree_row_h - dot_sz) * 0.5f);
+                float text_y_off = roundf(17.0f * ui_scale);
+
+                emit_solid_quad_2d(left_r_buf, &lr_count, max_rects,
+                                   0.0f, hud_h, (float)split_x, (float)fb_h,
+                                   (td3_vec4){0.052f, 0.062f, 0.084f, 0.98f});
+                emit_solid_quad_2d(left_r_buf, &lr_count, max_rects,
+                                   (float)split_x - div_w, hud_h, (float)split_x, (float)fb_h,
+                                   (td3_vec4){0.24f, 0.30f, 0.40f, 1.0f});
+
+                tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                float content_h = (float)tree_row_count * tree_row_h;
+                float max_ts = content_h > tree_view_h ? (content_h - tree_view_h) : 0.0f;
+                if (tree_scroll_y > max_ts) tree_scroll_y = max_ts;
+                if (tree_scroll_y < 0.0f) tree_scroll_y = 0.0f;
+
+                int64_t sel_doc = (selected_node >= 0 && (size_t)selected_node < corpus->node_count)
+                    ? (int64_t)corpus->nodes[selected_node].doc_idx : -1;
+
+                for (size_t r = 0; r < tree_row_count; ++r) {
+                    float y0 = tree_top + (float)r * tree_row_h - tree_scroll_y;
+                    float y1 = y0 + tree_row_h - fmaxf(1.0f, roundf(ui_scale * 0.5f));
+                    if (y1 < hud_h) continue;
+                    if (y0 > (float)fb_h) break;
+
+                    int32_t tn_idx = tree_rows[r];
+                    const td3_tree_node *tn = &file_tree->nodes[tn_idx];
+                    float indent = 10.0f * ui_scale + (float)tn->depth * 14.0f * ui_scale;
+                    bool is_sel_doc = (!tn->is_dir && tn->doc_idx == sel_doc);
+                    bool is_cursor = (tn_idx == tree_cursor_node);
+
+                    if (is_sel_doc) {
+                        emit_solid_quad_2d(left_r_buf, &lr_count, max_rects,
+                                           pad_row, y0, (float)split_x - pad_row - div_w, y1,
+                                           (td3_vec4){0.18f, 0.28f, 0.42f, 0.90f});
+                    } else if (is_cursor) {
+                        emit_solid_quad_2d(left_r_buf, &lr_count, max_rects,
+                                           pad_row, y0, (float)split_x - pad_row - div_w, y1,
+                                           (td3_vec4){0.20f, 0.28f, 0.38f, 0.65f});
+                    } else if (tn->is_dir && tn_idx == active_folder_node) {
+                        emit_solid_quad_2d(left_r_buf, &lr_count, max_rects,
+                                           pad_row, y0, (float)split_x - pad_row - div_w, y1,
+                                           (td3_vec4){0.16f, 0.20f, 0.28f, 0.85f});
+                    }
+                    if (is_cursor) {
+                        emit_solid_quad_2d(left_r_buf, &lr_count, max_rects,
+                                           pad_row, y0, pad_row + accent_w, y1,
+                                           (td3_vec4){0.45f, 0.74f, 1.0f, 0.95f});
+                    }
+
+                    char line[160];
+                    td3_vec4 tcol;
+                    float tx = indent;
+                    if (tn->is_dir) {
+                        snprintf(line, sizeof(line), "%s %s", tn->expanded ? "v" : ">", tn->name);
+                        tcol = is_cursor
+                            ? (td3_vec4){0.94f, 0.97f, 1.0f, 1.0f}
+                            : (td3_vec4){0.82f, 0.88f, 0.96f, 0.95f};
+                    } else {
+                        if (tn->doc_idx >= 0 && (size_t)tn->doc_idx < corpus->doc_count) {
+                            size_t fc = corpus->docs[tn->doc_idx].first_chunk;
+                            if (fc < corpus->node_count) {
+                                td3_vec4 dc = g_cluster_colors[corpus->nodes[fc].cluster_id & 7u];
+                                emit_solid_quad_2d(left_r_buf, &lr_count, max_rects,
+                                                   indent, y0 + dot_y_off, indent + dot_sz, y0 + dot_y_off + dot_sz, dc);
+                            }
+                        }
+                        tx = indent + dot_sz + roundf(5.0f * ui_scale);
+                        snprintf(line, sizeof(line), "%s", tn->name);
+                        tcol = is_sel_doc
+                            ? (td3_vec4){1.0f, 0.95f, 0.80f, 1.0f}
+                            : (is_cursor
+                                ? (td3_vec4){0.92f, 0.96f, 1.0f, 1.0f}
+                                : (td3_vec4){0.74f, 0.78f, 0.85f, 0.92f});
+                    }
+                    lt_count += emit_hud_text(hud_sans, &frame_arena, line,
+                                              tx, y0 + text_y_off, tcol,
+                                              left_t_buf + lt_count, max_text - lt_count);
+                }
+            }
+
             /* Tier-1 points (skip nodes already promoted to Tier 2/3 cards or bleeding over Focus dome) */
+            const char *folder_prefix = NULL;
+            size_t folder_plen = 0;
+            if (search_len == 0 && file_tree && active_folder_node >= 0 && (size_t)active_folder_node < file_tree->node_count) {
+                folder_prefix = file_tree->nodes[active_folder_node].rel_path;
+                folder_plen = strlen(folder_prefix);
+            }
             for (size_t i = 0; i < corpus->node_count && pcount < max_pts; ++i) {
                 if (is_card_node[i]) continue;
                 const td3_chunk_node *cn = &corpus->nodes[i];
@@ -1997,6 +2391,11 @@ int main(int argc, char **argv) {
                     col = (td3_vec4){1.0f, 0.88f, 0.22f, 1.0f};
                 } else if (search_len > 0) {
                     col.w = 0.28f;
+                } else if (folder_prefix && folder_plen > 0) {
+                    const char *rp = corpus->docs[cn->doc_idx].rel_path;
+                    bool in_dir = (rp && strncmp(rp, folder_prefix, folder_plen) == 0 && rp[folder_plen] == '/');
+                    if (in_dir) col.w = 1.0f;
+                    else col.w = 0.20f;
                 }
                 point_verts[pcount++] = (td3_grid_vertex){cn->pos3d, col};
             }
@@ -2017,28 +2416,32 @@ int main(int argc, char **argv) {
                     if (clip.w <= 0.1f) continue;
                     float sx = (float)split_x + ((clip.x / clip.w) * 0.5f + 0.5f) * (float)right_w;
                     float sy = ((clip.y / clip.w) * 0.5f + 0.5f) * (float)fb_h;
-                    if (sx < (float)split_x + 20.0f || sx > (float)fb_w - 20.0f || sy < 58.0f || sy > (float)fb_h - 16.0f) continue;
-                    if (has_sel_occ && sx >= occ_x0 - 20.0f && sx <= occ_x1 + 20.0f && sy >= occ_y0 - 12.0f && sy <= occ_y1 + 12.0f) continue;
+                    float margin_x = 20.0f * ui_scale;
+                    float min_y = hud_h + 16.0f * ui_scale;
+                    float max_y = (float)fb_h - 16.0f * ui_scale;
+                    if (sx < (float)split_x + margin_x || sx > (float)fb_w - margin_x || sy < min_y || sy > max_y) continue;
+                    if (has_sel_occ && sx >= occ_x0 - margin_x && sx <= occ_x1 + margin_x &&
+                        sy >= occ_y0 - 12.0f * ui_scale && sy <= occ_y1 + 12.0f * ui_scale) continue;
 
                     td3_shaped_glyph *glyphs = NULL;
                     size_t gcount = 0;
                     float adv = 0.0f;
-                    if (!td3_font_shape_utf8(fonts.faces[TD3_FONT_SCRIPT], rg->label, strlen(rg->label),
+                    if (!td3_font_shape_utf8(hud_sans, rg->label, strlen(rg->label),
                                              &frame_arena, &glyphs, &gcount, &adv) || gcount == 0) {
                         continue;
                     }
-                    float pad_x = 10.0f;
-                    float pad_y = 6.0f;
+                    float pad_x = 10.0f * ui_scale;
+                    float pad_y = 6.0f * ui_scale;
                     float tx = sx - adv * 0.5f;
-                    float ty = sy + 4.0f;
+                    float ty = sy + 4.0f * ui_scale;
                     td3_vec4 base_col = g_cluster_colors[rg->cluster_id & 7u];
                     emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u,
-                                       tx - pad_x, ty - 14.0f - pad_y * 0.5f,
-                                       tx + adv + pad_x, ty + 4.0f + pad_y * 0.5f,
+                                       tx - pad_x, ty - 14.0f * ui_scale - pad_y * 0.5f,
+                                       tx + adv + pad_x, ty + 4.0f * ui_scale + pad_y * 0.5f,
                                        (td3_vec4){0.05f, 0.06f, 0.09f, 0.72f * alpha});
                     emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u,
-                                       tx - pad_x, ty - 14.0f - pad_y * 0.5f,
-                                       tx - pad_x + 3.0f, ty + 4.0f + pad_y * 0.5f,
+                                       tx - pad_x, ty - 14.0f * ui_scale - pad_y * 0.5f,
+                                       tx - pad_x + 3.0f * ui_scale, ty + 4.0f * ui_scale + pad_y * 0.5f,
                                        (td3_vec4){base_col.x, base_col.y, base_col.z, 0.95f * alpha});
                     td3_vec4 text_col = {
                         base_col.x + (1.0f - base_col.x) * 0.35f,
@@ -2046,7 +2449,7 @@ int main(int argc, char **argv) {
                         base_col.z + (1.0f - base_col.z) * 0.35f,
                         alpha
                     };
-                    ht_count += emit_hud_text(fonts.faces[TD3_FONT_SCRIPT], &frame_arena, rg->label,
+                    ht_count += emit_hud_text(hud_sans, &frame_arena, rg->label,
                                               tx, ty, text_col,
                                               hud_t_buf + ht_count, 16384u - ht_count);
                 }
@@ -2071,28 +2474,32 @@ int main(int argc, char **argv) {
                     if (clip.w <= 0.1f) continue;
                     float sx = (float)split_x + ((clip.x / clip.w) * 0.5f + 0.5f) * (float)right_w;
                     float sy = ((clip.y / clip.w) * 0.5f + 0.5f) * (float)fb_h;
-                    if (sx < (float)split_x + 20.0f || sx > (float)fb_w - 20.0f || sy < 58.0f || sy > (float)fb_h - 16.0f) continue;
-                    if (has_sel_occ && sx >= occ_x0 - 20.0f && sx <= occ_x1 + 20.0f && sy >= occ_y0 - 12.0f && sy <= occ_y1 + 12.0f) continue;
+                    float margin_x = 20.0f * ui_scale;
+                    float min_y = hud_h + 16.0f * ui_scale;
+                    float max_y = (float)fb_h - 16.0f * ui_scale;
+                    if (sx < (float)split_x + margin_x || sx > (float)fb_w - margin_x || sy < min_y || sy > max_y) continue;
+                    if (has_sel_occ && sx >= occ_x0 - margin_x && sx <= occ_x1 + margin_x &&
+                        sy >= occ_y0 - 12.0f * ui_scale && sy <= occ_y1 + 12.0f * ui_scale) continue;
 
                     td3_shaped_glyph *glyphs = NULL;
                     size_t gcount = 0;
                     float adv = 0.0f;
-                    if (!td3_font_shape_utf8(fonts.faces[TD3_FONT_SCRIPT], sg->label, strlen(sg->label),
+                    if (!td3_font_shape_utf8(hud_sans, sg->label, strlen(sg->label),
                                              &frame_arena, &glyphs, &gcount, &adv) || gcount == 0) {
                         continue;
                     }
-                    float pad_x = 8.0f;
-                    float pad_y = 5.0f;
+                    float pad_x = 8.0f * ui_scale;
+                    float pad_y = 5.0f * ui_scale;
                     float tx = sx - adv * 0.5f;
-                    float ty = sy + 4.0f;
+                    float ty = sy + 4.0f * ui_scale;
                     td3_vec4 base_col = g_cluster_colors[pc];
                     emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u,
-                                       tx - pad_x, ty - 14.0f - pad_y * 0.5f,
-                                       tx + adv + pad_x, ty + 4.0f + pad_y * 0.5f,
+                                       tx - pad_x, ty - 14.0f * ui_scale - pad_y * 0.5f,
+                                       tx + adv + pad_x, ty + 4.0f * ui_scale + pad_y * 0.5f,
                                        (td3_vec4){0.05f, 0.06f, 0.09f, 0.72f * alpha});
                     emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u,
-                                       tx - pad_x, ty - 14.0f - pad_y * 0.5f,
-                                       tx - pad_x + 3.0f, ty + 4.0f + pad_y * 0.5f,
+                                       tx - pad_x, ty - 14.0f * ui_scale - pad_y * 0.5f,
+                                       tx - pad_x + 3.0f * ui_scale, ty + 4.0f * ui_scale + pad_y * 0.5f,
                                        (td3_vec4){base_col.x, base_col.y, base_col.z, 0.95f * alpha});
                     td3_vec4 text_col = {
                         base_col.x + (1.0f - base_col.x) * 0.35f,
@@ -2100,7 +2507,7 @@ int main(int argc, char **argv) {
                         base_col.z + (1.0f - base_col.z) * 0.35f,
                         alpha
                     };
-                    ht_count += emit_hud_text(fonts.faces[TD3_FONT_SCRIPT], &frame_arena, sg->label,
+                    ht_count += emit_hud_text(hud_sans, &frame_arena, sg->label,
                                               tx, ty, text_col,
                                               hud_t_buf + ht_count, 16384u - ht_count);
                 }
@@ -2111,9 +2518,9 @@ int main(int argc, char **argv) {
                     size_t ni = hit_indices[h];
                     if (is_card_node[ni] && nearest_dist < 10.5f) continue;
                     const td3_doc_entry *hd = &corpus->docs[corpus->nodes[ni].doc_idx];
-                    ht_count = emit_label_2d_screen(fonts.faces[TD3_FONT_SCRIPT], &frame_arena,
+                    ht_count = emit_label_2d_screen(hud_sans, &frame_arena,
                                                     hd->title, corpus->nodes[ni].pos3d,
-                                                    view_proj, split_x, right_w, fb_h,
+                                                    view_proj, split_x, right_w, fb_h, ui_scale,
                                                     has_sel_occ, occ_x0, occ_y0, occ_x1, occ_y1,
                                                     (td3_vec4){1.0f, 0.88f, 0.22f, 1.0f},
                                                     hud_t_buf, ht_count, 16384u);
@@ -2137,14 +2544,19 @@ int main(int argc, char **argv) {
                     snprintf(status, sizeof(status),
                              "td3  |  %.0f FPS  |  %s [Focus]  |  Alt+WASD/Arrows: Select  Enter: Center/Lock  Click [[link]]: Jump  Space/Esc: Exit",
                              fps_val, sel_title);
+                } else if (tree_open) {
+                    snprintf(status, sizeof(status),
+                             "td3  |  %.0f FPS  |  %s  |  Arrows: Files  Enter: Open/Toggle  Tab: Hide Files  WASD/RF: Move  Q/E: Turn  Drag: Look",
+                             fps_val, sel_title);
                 } else {
                     snprintf(status, sizeof(status),
-                             "td3  |  %.0f FPS  |  %s  |  Space: Focus  WASD/RF: Move  Q/E: Turn  Z/X/C: Roll/Level  Shift: Boost  Drag: Look",
+                             "td3  |  %.0f FPS  |  %s  |  Tab: Files  L: Labels  Space: Focus  WASD/RF: Move  Q/E: Turn  Z/X/C: Roll/Level  Drag: Look",
                              fps_val, sel_title);
                 }
             }
-            ht_count += emit_hud_text(fonts.faces[TD3_FONT_MONO], &frame_arena, status,
-                                      16.0f, 27.0f, (td3_vec4){0.86f, 0.91f, 0.98f, 0.96f},
+            ht_count += emit_hud_text(hud_mono, &frame_arena, status,
+                                      16.0f * ui_scale, roundf(27.0f * ui_scale),
+                                      (td3_vec4){0.86f, 0.91f, 0.98f, 0.96f},
                                       hud_t_buf + ht_count, 16384u - ht_count);
 
             frame.line_verts = line_verts;
@@ -2190,8 +2602,9 @@ int main(int argc, char **argv) {
             snprintf(status, sizeof(status),
                      "td3 [%s]  |  %.0f FPS  |  %s  |  Tab: 2D/3D  Esc: Quit",
                      single_mode_2d ? "2D" : "3D", fps_val, single_label);
-            size_t hc = emit_hud_text(fonts.faces[TD3_FONT_MONO], &frame_arena, status,
-                                      16.0f, 28.0f, (td3_vec4){0.82f, 0.88f, 0.96f, 0.95f},
+            size_t hc = emit_hud_text(hud_mono, &frame_arena, status,
+                                      16.0f * ui_scale, roundf(27.0f * ui_scale),
+                                      (td3_vec4){0.82f, 0.88f, 0.96f, 0.95f},
                                       hud_t_buf, 16384u);
 
             frame.line_verts = single_mode_2d ? NULL : line_verts;
@@ -2241,9 +2654,13 @@ int main(int argc, char **argv) {
     td3_wl_destroy(wl);
     cloud_doc_cache_destroy(doc_cache, TD3_CLOUD_DOC_SLOTS);
     td3_arena_destroy(&single_arena);
+    if (ui_sans_face) td3_font_face_destroy(ui_sans_face);
+    if (ui_mono_face) td3_font_face_destroy(ui_mono_face);
     td3_font_set_destroy(&fonts);
     td3_font_system_destroy(font_sys);
     td3_free(single_buf);
+    td3_free(tree_rows);
+    td3_file_tree_destroy(file_tree);
     td3_embed_destroy(embedder);
     td3_corpus_destroy(corpus);
 

@@ -1219,3 +1219,160 @@ size_t td3_corpus_hybrid_search(
 
     return count;
 }
+
+static int str_cmp_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+static int32_t tree_add_node(
+    td3_file_tree *tree,
+    const char *name,
+    size_t name_len,
+    const char *rel_path,
+    size_t rel_len,
+    bool is_dir,
+    int64_t doc_idx,
+    int32_t parent,
+    uint32_t depth
+) {
+    if (tree->node_count == tree->node_cap) {
+        size_t ncap = tree->node_cap ? tree->node_cap * 2u : 256u;
+        tree->nodes = (td3_tree_node *)td3_realloc(tree->nodes, ncap * sizeof(*tree->nodes));
+        tree->node_cap = ncap;
+    }
+    int32_t idx = (int32_t)tree->node_count++;
+    td3_tree_node *n = &tree->nodes[idx];
+    memset(n, 0, sizeof(*n));
+    n->name = arena_dup_slice(&tree->arena, name, name_len);
+    n->rel_path = arena_dup_slice(&tree->arena, rel_path, rel_len);
+    n->is_dir = is_dir;
+    n->expanded = false;
+    n->doc_idx = doc_idx;
+    n->parent = parent;
+    n->first_child = -1;
+    n->next_sibling = -1;
+    n->depth = depth;
+
+    /* Insert sorted: folders first, then files, case-insensitive alphabetical */
+    int32_t *head = (parent < 0) ? &tree->first_root : &tree->nodes[parent].first_child;
+    int32_t *link = head;
+    while (*link >= 0) {
+        const td3_tree_node *cur = &tree->nodes[*link];
+        if (n->is_dir && !cur->is_dir) break;
+        if (n->is_dir == cur->is_dir && str_cmp_ci(n->name, cur->name) < 0) break;
+        link = &tree->nodes[*link].next_sibling;
+    }
+    n->next_sibling = *link;
+    *link = idx;
+    return idx;
+}
+
+static int32_t tree_find_child_dir(const td3_file_tree *tree, int32_t parent, const char *name, size_t len) {
+    int32_t cur = (parent < 0) ? tree->first_root : tree->nodes[parent].first_child;
+    while (cur >= 0) {
+        const td3_tree_node *n = &tree->nodes[cur];
+        if (!n->is_dir) break; /* folders come first */
+        if (strlen(n->name) == len && memcmp(n->name, name, len) == 0) {
+            return cur;
+        }
+        cur = n->next_sibling;
+    }
+    return -1;
+}
+
+td3_file_tree *td3_file_tree_build(const td3_corpus *corpus) {
+    if (!corpus) return NULL;
+    td3_file_tree *tree = (td3_file_tree *)td3_calloc(1, sizeof(*tree));
+    td3_arena_init(&tree->arena, 64u * 1024u);
+    tree->first_root = -1;
+    tree->doc_count = corpus->doc_count;
+    if (corpus->doc_count > 0) {
+        tree->doc_to_node = (int32_t *)td3_alloc(corpus->doc_count * sizeof(int32_t));
+        for (size_t i = 0; i < corpus->doc_count; ++i) tree->doc_to_node[i] = -1;
+    }
+
+    for (size_t d = 0; d < corpus->doc_count; ++d) {
+        const char *rp = corpus->docs[d].rel_path;
+        if (!rp || !rp[0]) continue;
+        size_t rlen = strlen(rp);
+        size_t pos = 0;
+        int32_t parent = -1;
+        uint32_t depth = 0;
+
+        while (pos < rlen) {
+            const char *slash = strchr(rp + pos, '/');
+            if (slash) {
+                size_t slen = (size_t)(slash - (rp + pos));
+                if (slen > 0) {
+                    int32_t dir_idx = tree_find_child_dir(tree, parent, rp + pos, slen);
+                    if (dir_idx < 0) {
+                        dir_idx = tree_add_node(tree, rp + pos, slen, rp, (size_t)(slash - rp),
+                                                true, -1, parent, depth);
+                    }
+                    parent = dir_idx;
+                    depth++;
+                }
+                pos = (size_t)(slash - rp) + 1u;
+            } else {
+                const char *title = corpus->docs[d].title;
+                const char *fname = (title && title[0]) ? title : (rp + pos);
+                size_t flen = (title && title[0]) ? strlen(title) : (rlen - pos);
+                int32_t fi = tree_add_node(tree, fname, flen, rp, rlen, false, (int64_t)d, parent, depth);
+                tree->doc_to_node[d] = fi;
+                break;
+            }
+        }
+    }
+    return tree;
+}
+
+void td3_file_tree_destroy(td3_file_tree *tree) {
+    if (!tree) return;
+    td3_free(tree->doc_to_node);
+    td3_free(tree->nodes);
+    td3_arena_destroy(&tree->arena);
+    td3_free(tree);
+}
+
+int32_t td3_file_tree_reveal_doc(td3_file_tree *tree, int64_t doc_idx) {
+    if (!tree || doc_idx < 0 || (size_t)doc_idx >= tree->doc_count) return -1;
+    int32_t ni = tree->doc_to_node[doc_idx];
+    if (ni < 0 || (size_t)ni >= tree->node_count) return -1;
+    int32_t p = tree->nodes[ni].parent;
+    while (p >= 0) {
+        tree->nodes[p].expanded = true;
+        p = tree->nodes[p].parent;
+    }
+    return ni;
+}
+
+static void tree_collect_visible(
+    const td3_file_tree *tree,
+    int32_t idx,
+    int32_t *out_indices,
+    size_t max_out,
+    size_t *io_count
+) {
+    while (idx >= 0 && *io_count < max_out) {
+        out_indices[(*io_count)++] = idx;
+        const td3_tree_node *n = &tree->nodes[idx];
+        if (n->is_dir && n->expanded && n->first_child >= 0) {
+            tree_collect_visible(tree, n->first_child, out_indices, max_out, io_count);
+        }
+        idx = n->next_sibling;
+    }
+}
+
+size_t td3_file_tree_visible(const td3_file_tree *tree, int32_t *out_indices, size_t max_out) {
+    if (!tree || !out_indices || max_out == 0) return 0;
+    size_t count = 0;
+    tree_collect_visible(tree, tree->first_root, out_indices, max_out, &count);
+    return count;
+}

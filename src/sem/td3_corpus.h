@@ -118,4 +118,31 @@ size_t td3_corpus_hybrid_search(
     float *out_score
 );
 
+typedef struct td3_tree_node {
+    char *name;
+    char *rel_path;
+    bool is_dir;
+    bool expanded;
+    int64_t doc_idx;      /* >= 0 for files, -1 for dirs */
+    int32_t parent;
+    int32_t first_child;
+    int32_t next_sibling;
+    uint32_t depth;
+} td3_tree_node;
+
+typedef struct td3_file_tree {
+    td3_arena arena;
+    td3_tree_node *nodes;
+    size_t node_count;
+    size_t node_cap;
+    int32_t first_root;
+    int32_t *doc_to_node;
+    size_t doc_count;
+} td3_file_tree;
+
+td3_file_tree *td3_file_tree_build(const td3_corpus *corpus);
+void td3_file_tree_destroy(td3_file_tree *tree);
+int32_t td3_file_tree_reveal_doc(td3_file_tree *tree, int64_t doc_idx);
+size_t td3_file_tree_visible(const td3_file_tree *tree, int32_t *out_indices, size_t max_out);
+
 #endif /* TD3_CORPUS_H */

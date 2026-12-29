@@ -63,7 +63,9 @@ Camera control keys use physical keycodes (layout-independent across QWERTY/QWER
 | Double-click | Focus and lock onto document for 3D reading |
 | Click `[[wikilink]]` | Jump to linked document |
 | `Backspace` | Return to previous document (wikilink history) |
-| `Tab` | Toggle 2D/3D view (single-file mode) |
+| `Tab` | Toggle folder/file tree sidebar (cloud mode) or 2D/3D view (single-file) |
+| Arrows (sidebar open) | Navigate tree (`Up`/`Down` move, `Right` expand/open, `Left` collapse/parent, `Enter` toggle/focus) |
+| `L` | Toggle 3D region captions |
 | `Esc` | Unlock / exit Focus / pull back / quit |
 
 ## License

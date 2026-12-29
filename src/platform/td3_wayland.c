@@ -183,6 +183,7 @@ static void kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct
 static void kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *s) {
     td3_wayland *wl = (td3_wayland *)data;
     wl->input.key_w = wl->input.key_a = wl->input.key_s = wl->input.key_d = false;
+    wl->input.arrow_up = wl->input.arrow_down = wl->input.arrow_left = wl->input.arrow_right = false;
     wl->input.key_q = wl->input.key_e = wl->input.key_r = wl->input.key_f = false;
     wl->input.key_z = wl->input.key_x = wl->input.key_c = false;
     wl->input.key_shift = wl->input.key_alt = false;
@@ -197,24 +198,48 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
     bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
     switch (key) {
         case KEY_W:
-        case KEY_UP:
             if (pressed && wl->input.key_alt) wl->input.nav_up = true;
             else wl->input.key_w = pressed;
             break;
         case KEY_S:
-        case KEY_DOWN:
             if (pressed && wl->input.key_alt) wl->input.nav_down = true;
             else wl->input.key_s = pressed;
             break;
         case KEY_A:
-        case KEY_LEFT:
             if (pressed && wl->input.key_alt) wl->input.nav_left = true;
             else wl->input.key_a = pressed;
             break;
         case KEY_D:
-        case KEY_RIGHT:
             if (pressed && wl->input.key_alt) wl->input.nav_right = true;
             else wl->input.key_d = pressed;
+            break;
+        case KEY_UP:
+            if (pressed && wl->input.key_alt) wl->input.nav_up = true;
+            else {
+                wl->input.arrow_up = pressed;
+                if (pressed) wl->input.arrow_up_press = true;
+            }
+            break;
+        case KEY_DOWN:
+            if (pressed && wl->input.key_alt) wl->input.nav_down = true;
+            else {
+                wl->input.arrow_down = pressed;
+                if (pressed) wl->input.arrow_down_press = true;
+            }
+            break;
+        case KEY_LEFT:
+            if (pressed && wl->input.key_alt) wl->input.nav_left = true;
+            else {
+                wl->input.arrow_left = pressed;
+                if (pressed) wl->input.arrow_left_press = true;
+            }
+            break;
+        case KEY_RIGHT:
+            if (pressed && wl->input.key_alt) wl->input.nav_right = true;
+            else {
+                wl->input.arrow_right = pressed;
+                if (pressed) wl->input.arrow_right_press = true;
+            }
             break;
         case KEY_Q:
             wl->input.key_q = pressed;
@@ -640,6 +665,7 @@ void td3_wl_consume_input(td3_wayland *wl, td3_wl_input *out_input) {
     wl->input.key_space = false;
     wl->input.key_l = false;
     wl->input.nav_up = wl->input.nav_down = wl->input.nav_left = wl->input.nav_right = false;
+    wl->input.arrow_up_press = wl->input.arrow_down_press = wl->input.arrow_left_press = wl->input.arrow_right_press = false;
     wl->input.click_event = false;
     wl->input.double_click = false;
     wl->input.text_len = 0;

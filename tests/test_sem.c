@@ -212,7 +212,7 @@ static void test_autolinks(void) {
     TD3_ASSERT(dir != NULL);
     if (!dir) return;
 
-    char p1[512], p2[512], p3[512];
+    char p1[512], p2[544], p3[544];
     snprintf(p1, sizeof(p1), "%s/machine.md", dir);
     write_text_file(p1, "---\ntitle: Machine\n---\n# Machine\n");
     snprintf(p2, sizeof(p2), "%s/ml.md", dir);
@@ -407,6 +407,55 @@ static void test_hybrid_search(void) {
     rmdir(dir);
 }
 
+static void test_file_tree(void) {
+    char tmpl[] = "/tmp/td3_test_tree_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TD3_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/zeta", dir);
+    mkdir(sub, 0755);
+
+    char p1[512], p2[544], p3[544];
+    snprintf(p1, sizeof(p1), "%s/root_a.md", dir);
+    write_text_file(p1, "---\ntitle: Root A\n---\n# Root A\n");
+    snprintf(p2, sizeof(p2), "%s/child_b.md", sub);
+    write_text_file(p2, "---\ntitle: Child B\n---\n# Child B\n");
+    snprintf(p3, sizeof(p3), "%s/child_a.md", sub);
+    write_text_file(p3, "---\ntitle: Child A\n---\n# Child A\n");
+
+    td3_corpus *c = td3_corpus_scan(dir, 0, 512u);
+    TD3_ASSERT(c != NULL && c->doc_count == 3);
+    td3_file_tree *tree = td3_file_tree_build(c);
+    TD3_ASSERT(tree != NULL);
+
+    /* Collapsed by default: folder 'zeta' comes before file 'Root A' */
+    int32_t vis[16];
+    size_t vc = td3_file_tree_visible(tree, vis, 16u);
+    TD3_ASSERT_EQ(vc, 2);
+    TD3_ASSERT(tree->nodes[vis[0]].is_dir && strcmp(tree->nodes[vis[0]].name, "zeta") == 0);
+    TD3_ASSERT(!tree->nodes[vis[1]].is_dir && strcmp(tree->nodes[vis[1]].name, "Root A") == 0);
+
+    /* Reveal Child B: auto-expands 'zeta' and shows sorted children */
+    int64_t cb_doc = td3_corpus_resolve_wikilink(c, "Child B");
+    TD3_ASSERT(cb_doc >= 0);
+    int32_t ni = td3_file_tree_reveal_doc(tree, cb_doc);
+    TD3_ASSERT(ni >= 0);
+    vc = td3_file_tree_visible(tree, vis, 16u);
+    TD3_ASSERT_EQ(vc, 4);
+    TD3_ASSERT(strcmp(tree->nodes[vis[1]].name, "Child A") == 0);
+    TD3_ASSERT(strcmp(tree->nodes[vis[2]].name, "Child B") == 0);
+
+    td3_file_tree_destroy(tree);
+    td3_corpus_destroy(c);
+    remove(p1);
+    remove(p2);
+    remove(p3);
+    rmdir(sub);
+    rmdir(dir);
+}
+
 int main(void) {
     test_corpus_cache_and_knn();
     test_oversized_block_and_masked_cache();
@@ -414,6 +463,7 @@ int main(void) {
     test_region_labels();
     test_subregion_labels();
     test_hybrid_search();
+    test_file_tree();
     test_umap_clusters();
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);

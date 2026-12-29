@@ -260,10 +260,12 @@ static td3_font_face *face_load_into_atlas_index(
 
     face->sys = sys;
     face->pixel_size = pixel_size;
-    face->face_id = face_id;
-    if (face_id >= atlas->next_face_id) {
+    if (face_id == UINT32_MAX) {
+        face_id = atlas->next_face_id++;
+    } else if (face_id >= atlas->next_face_id) {
         atlas->next_face_id = face_id + 1u;
     }
+    face->face_id = face_id;
     size_t plen = strlen(font_path);
     if (plen >= sizeof(face->path)) plen = sizeof(face->path) - 1u;
     memcpy(face->path, font_path, plen);
