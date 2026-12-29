@@ -55,10 +55,46 @@ static void test_camera(void) {
     TD3_ASSERT_NEAR(tgt_v.z, -cam.distance, 1e-4);
 }
 
+static void test_fly_camera(void) {
+    td3_fly_camera fc;
+    td3_fly_camera_init(&fc, (td3_vec3){0.0f, 2.0f, 10.0f}, 0.0f, -0.2f);
+
+    td3_vec3 fwd, right, up;
+    td3_fly_camera_basis(&fc, &fwd, &right, &up);
+    TD3_ASSERT_NEAR(td3_vec3_len(fwd), 1.0f, 1e-5);
+    TD3_ASSERT_NEAR(td3_vec3_len(right), 1.0f, 1e-5);
+    TD3_ASSERT_NEAR(td3_vec3_len(up), 1.0f, 1e-5);
+    TD3_ASSERT_NEAR(td3_vec3_dot(fwd, right), 0.0f, 1e-5);
+    TD3_ASSERT_NEAR(td3_vec3_dot(fwd, up), 0.0f, 1e-5);
+
+    td3_vec3 cray = td3_fly_camera_ray(&fc, 0.0f, 0.0f, 16.0f / 9.0f);
+    TD3_ASSERT_NEAR(cray.x, fwd.x, 1e-5);
+    TD3_ASSERT_NEAR(cray.y, fwd.y, 1e-5);
+    TD3_ASSERT_NEAR(cray.z, fwd.z, 1e-5);
+
+    td3_vec3 pivot = {0.0f, 0.0f, 0.0f};
+    float d0 = td3_vec3_len(td3_vec3_sub(fc.pos, pivot));
+    td3_fly_camera_orbit_pivot(&fc, pivot, 0.4f, 0.2f);
+    float d1 = td3_vec3_len(td3_vec3_sub(fc.pos, pivot));
+    TD3_ASSERT_NEAR(d0, d1, 1e-4);
+    td3_fly_camera_basis(&fc, &fwd, NULL, NULL);
+    td3_vec3 to_pivot = td3_vec3_normalize(td3_vec3_sub(pivot, fc.pos));
+    TD3_ASSERT_NEAR(td3_vec3_dot(fwd, to_pivot), 1.0f, 1e-4);
+
+    /* 6-DOF roll & level horizon */
+    td3_fly_camera_rotate_local(&fc, 0.0f, 0.0f, 0.7f);
+    td3_fly_camera_basis(&fc, &fwd, &right, &up);
+    TD3_ASSERT(fabsf(right.y) > 0.2f);
+    td3_fly_camera_level_horizon(&fc, 1.0f);
+    td3_fly_camera_basis(&fc, &fwd, &right, &up);
+    TD3_ASSERT_NEAR(right.y, 0.0f, 1e-4);
+}
+
 int main(void) {
     test_vec3();
     test_matrices_vk();
     test_camera();
+    test_fly_camera();
     if (g_td3_test_failures != 0) {
         return 1;
     }

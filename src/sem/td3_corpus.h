@@ -1,0 +1,77 @@
+#ifndef TD3_CORPUS_H
+#define TD3_CORPUS_H
+
+#include "core/td3_math.h"
+#include "core/td3_mem.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct td3_doc_entry {
+    char *path;
+    char *rel_path;
+    char *uuid;
+    char *title;
+    char *creation_date;
+    char *context;
+    uint64_t rel_path_hash;
+    uint64_t content_hash;
+    int64_t mtime;
+    size_t first_chunk;
+    size_t chunk_count;
+} td3_doc_entry;
+
+typedef struct td3_chunk_node {
+    size_t doc_idx;
+    size_t chunk_idx;
+    uint32_t byte_start;
+    uint32_t byte_end;
+    uint64_t chunk_hash;
+    char *heading;
+    td3_vec3 pos3d;
+    uint32_t cluster_id;
+} td3_chunk_node;
+
+typedef struct td3_idx_slot {
+    uint64_t hash;
+    const char *key;
+    int64_t doc_idx;
+    bool occupied;
+} td3_idx_slot;
+
+typedef struct td3_corpus {
+    char *root_dir;
+    td3_arena arena;
+
+    td3_doc_entry *docs;
+    size_t doc_count;
+    size_t doc_cap;
+
+    td3_chunk_node *nodes;
+    size_t node_count;
+    size_t node_cap;
+
+    float *embeddings; /* node_count * embed_dim, L2-normalized */
+    uint32_t embed_dim;
+
+    td3_idx_slot *uuid_map;
+    size_t uuid_map_cap;
+    td3_idx_slot *title_map;
+    size_t title_map_cap;
+} td3_corpus;
+
+uint64_t td3_fnv1a_64(const void *data, size_t len);
+uint64_t td3_fnv1a_64_lower(const char *s, size_t len);
+
+/* Strictly read-only scan of root_dir for .md files */
+td3_corpus *td3_corpus_scan(const char *root_dir, size_t max_docs, size_t max_chunk_chars);
+void td3_corpus_destroy(td3_corpus *corpus);
+
+bool td3_corpus_alloc_embeddings(td3_corpus *corpus, uint32_t embed_dim);
+int64_t td3_corpus_resolve_wikilink(const td3_corpus *corpus, const char *target);
+
+/* Read [byte_start, byte_end) strictly read-only; caller frees with td3_free() */
+char *td3_corpus_read_chunk_text(const td3_corpus *corpus, size_t node_idx, size_t *out_len);
+
+#endif /* TD3_CORPUS_H */

@@ -24,6 +24,8 @@ typedef struct td3_frame_data {
     td3_mat4 view_proj;
     td3_mat4 hud_proj;
 
+    uint32_t split_x; /* 0 = single pane; > 0 = left [0, split_x) 2D doc, right [split_x, w) 3D cloud */
+
     const td3_grid_vertex *line_verts;
     size_t line_vert_count;
 
@@ -33,11 +35,17 @@ typedef struct td3_frame_data {
     const td3_grid_vertex *rect3d_verts;
     size_t rect3d_vert_count;
 
-    const td3_grid_vertex *rect2d_verts;
-    size_t rect2d_vert_count;
-
     const td3_text_vertex *text3d_verts;
     size_t text3d_vert_count;
+
+    const td3_grid_vertex *doc2d_rects;
+    size_t doc2d_rect_count;
+
+    const td3_text_vertex *doc2d_text;
+    size_t doc2d_text_count;
+
+    const td3_grid_vertex *rect2d_verts;
+    size_t rect2d_vert_count;
 
     const td3_text_vertex *text2d_verts;
     size_t text2d_vert_count;

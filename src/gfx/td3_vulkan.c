@@ -11,8 +11,8 @@
 #define TD3_MAX_FRAMES_IN_FLIGHT 2u
 #define TD3_MAX_LINE_VERTS       16384u
 #define TD3_MAX_POINT_VERTS      65536u
-#define TD3_MAX_RECT_VERTS       32768u
-#define TD3_MAX_TEXT_VERTS       131072u
+#define TD3_MAX_RECT_VERTS       131072u
+#define TD3_MAX_TEXT_VERTS       524288u
 
 typedef struct td3_buffer {
     VkBuffer buf;
@@ -61,6 +61,7 @@ struct td3_vulkan {
 
     VkPipelineLayout text_pipe_layout;
     VkPipeline text_pipeline;
+    VkPipeline text3d_pipeline;
 
     VkImage atlas_image;
     VkDeviceMemory atlas_mem;
@@ -71,8 +72,10 @@ struct td3_vulkan {
     td3_buffer line_vb[TD3_MAX_FRAMES_IN_FLIGHT];
     td3_buffer point_vb[TD3_MAX_FRAMES_IN_FLIGHT];
     td3_buffer rect3d_vb[TD3_MAX_FRAMES_IN_FLIGHT];
-    td3_buffer rect2d_vb[TD3_MAX_FRAMES_IN_FLIGHT];
     td3_buffer text3d_vb[TD3_MAX_FRAMES_IN_FLIGHT];
+    td3_buffer doc2d_rect_vb[TD3_MAX_FRAMES_IN_FLIGHT];
+    td3_buffer doc2d_text_vb[TD3_MAX_FRAMES_IN_FLIGHT];
+    td3_buffer rect2d_vb[TD3_MAX_FRAMES_IN_FLIGHT];
     td3_buffer text2d_vb[TD3_MAX_FRAMES_IN_FLIGHT];
 
     VkSemaphore img_avail[TD3_MAX_FRAMES_IN_FLIGHT];
@@ -354,7 +357,7 @@ static bool create_depth_resources(td3_vulkan *vk) {
     return vkCreateImageView(vk->device, &ivci, NULL, &vk->depth_view) == VK_SUCCESS;
 }
 
-static void destroy_swapchain_resources(td3_vulkan *vk) {
+static void destroy_swapchain_attachments(td3_vulkan *vk) {
     if (vk->framebuffers) {
         for (uint32_t i = 0; i < vk->swap_image_count; ++i) {
             if (vk->framebuffers[i]) vkDestroyFramebuffer(vk->device, vk->framebuffers[i], NULL);
@@ -376,19 +379,33 @@ static void destroy_swapchain_resources(td3_vulkan *vk) {
         td3_free(vk->swap_images);
         vk->swap_images = NULL;
     }
+    vk->swap_image_count = 0;
+}
+
+static void destroy_swapchain_resources(td3_vulkan *vk) {
+    destroy_swapchain_attachments(vk);
     if (vk->swapchain) {
         vkDestroySwapchainKHR(vk->device, vk->swapchain, NULL);
         vk->swapchain = VK_NULL_HANDLE;
     }
-    vk->swap_image_count = 0;
 }
 
-static bool create_swapchain_and_fbs(td3_vulkan *vk, uint32_t fb_w, uint32_t fb_h) {
+static bool create_swapchain_and_fbs(td3_vulkan *vk, uint32_t fb_w, uint32_t fb_h, VkSwapchainKHR old_sc) {
     VkSurfaceCapabilitiesKHR caps;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk->phys_dev, vk->surface, &caps);
+    VkResult cap_res = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk->phys_dev, vk->surface, &caps);
+    if (cap_res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed (%d)\n", (int)cap_res);
+        if (old_sc) vkDestroySwapchainKHR(vk->device, old_sc, NULL);
+        return false;
+    }
 
     uint32_t fmt_count = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(vk->phys_dev, vk->surface, &fmt_count, NULL);
+    if (fmt_count == 0) {
+        fprintf(stderr, "td3_vk: no surface formats available\n");
+        if (old_sc) vkDestroySwapchainKHR(vk->device, old_sc, NULL);
+        return false;
+    }
     VkSurfaceFormatKHR *fmts = (VkSurfaceFormatKHR *)td3_alloc(fmt_count * sizeof(*fmts));
     vkGetPhysicalDeviceSurfaceFormatsKHR(vk->phys_dev, vk->surface, &fmt_count, fmts);
 
@@ -403,13 +420,20 @@ static bool create_swapchain_and_fbs(td3_vulkan *vk, uint32_t fb_w, uint32_t fb_
     td3_free(fmts);
 
     VkExtent2D extent = {fb_w, fb_h};
-    if (caps.currentExtent.width != UINT32_MAX) {
+    if (caps.currentExtent.width != UINT32_MAX &&
+        caps.currentExtent.width > 0 &&
+        caps.currentExtent.height > 0) {
         extent = caps.currentExtent;
     } else {
         if (extent.width < caps.minImageExtent.width) extent.width = caps.minImageExtent.width;
         if (extent.width > caps.maxImageExtent.width) extent.width = caps.maxImageExtent.width;
         if (extent.height < caps.minImageExtent.height) extent.height = caps.minImageExtent.height;
         if (extent.height > caps.maxImageExtent.height) extent.height = caps.maxImageExtent.height;
+    }
+    if (extent.width == 0 || extent.height == 0) {
+        if (old_sc) vkDestroySwapchainKHR(vk->device, old_sc, NULL);
+        vk->swap_extent = (VkExtent2D){0, 0};
+        return true;
     }
 
     uint32_t img_count = caps.minImageCount + 1u;
@@ -436,8 +460,16 @@ static bool create_swapchain_and_fbs(td3_vulkan *vk, uint32_t fb_w, uint32_t fb_
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         .presentMode = VK_PRESENT_MODE_FIFO_KHR,
         .clipped = VK_TRUE,
+        .oldSwapchain = old_sc,
     };
-    if (vkCreateSwapchainKHR(vk->device, &sci, NULL, &vk->swapchain) != VK_SUCCESS) {
+    VkResult sc_res = vkCreateSwapchainKHR(vk->device, &sci, NULL, &vk->swapchain);
+    if (old_sc) {
+        vkDestroySwapchainKHR(vk->device, old_sc, NULL);
+    }
+    if (sc_res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: vkCreateSwapchainKHR failed (%d) for %ux%u\n",
+                (int)sc_res, extent.width, extent.height);
+        vk->swapchain = VK_NULL_HANDLE;
         return false;
     }
     vk->swap_format = chosen.format;
@@ -872,6 +904,16 @@ static bool create_pipelines(td3_vulkan *vk, const char *shader_dir) {
     if (ok) {
         ok = vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1, &gpci, NULL, &vk->text_pipeline) == VK_SUCCESS;
     }
+    VkPipelineDepthStencilStateCreateInfo ds_text3d = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = VK_TRUE,
+        .depthWriteEnable = VK_FALSE,
+        .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+    };
+    gpci.pDepthStencilState = &ds_text3d;
+    if (ok) {
+        ok = vkCreateGraphicsPipelines(vk->device, VK_NULL_HANDLE, 1, &gpci, NULL, &vk->text3d_pipeline) == VK_SUCCESS;
+    }
 
     vkDestroyShaderModule(vk->device, gvert, NULL);
     vkDestroyShaderModule(vk->device, gfrag, NULL);
@@ -887,8 +929,25 @@ static bool recreate_swapchain(td3_vulkan *vk, td3_wayland *wl) {
         return true;
     }
     vkDeviceWaitIdle(vk->device);
-    destroy_swapchain_resources(vk);
-    return create_swapchain_and_fbs(vk, fb_w, fb_h);
+
+    VkSwapchainKHR old_sc = vk->swapchain;
+    vk->swapchain = VK_NULL_HANDLE;
+    destroy_swapchain_attachments(vk);
+
+    /* Recreate semaphores so OUT_OF_DATE never leaves one in an invalid state */
+    VkSemaphoreCreateInfo smci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (uint32_t i = 0; i < TD3_MAX_FRAMES_IN_FLIGHT; ++i) {
+        if (vk->img_avail[i]) vkDestroySemaphore(vk->device, vk->img_avail[i], NULL);
+        if (vk->render_done[i]) vkDestroySemaphore(vk->device, vk->render_done[i], NULL);
+        if (vkCreateSemaphore(vk->device, &smci, NULL, &vk->img_avail[i]) != VK_SUCCESS ||
+            vkCreateSemaphore(vk->device, &smci, NULL, &vk->render_done[i]) != VK_SUCCESS) {
+            if (old_sc) vkDestroySwapchainKHR(vk->device, old_sc, NULL);
+            fprintf(stderr, "td3_vk: failed to recreate semaphores\n");
+            return false;
+        }
+    }
+
+    return create_swapchain_and_fbs(vk, fb_w, fb_h, old_sc);
 }
 
 td3_vulkan *td3_vk_create(td3_wayland *wl, td3_font_atlas *atlas, const char *shader_dir) {
@@ -919,7 +978,7 @@ td3_vulkan *td3_vk_create(td3_wayland *wl, td3_font_atlas *atlas, const char *sh
 
     uint32_t fb_w = 0, fb_h = 0;
     td3_wl_fb_size(wl, &fb_w, &fb_h);
-    if (!create_swapchain_and_fbs(vk, fb_w, fb_h) || !create_render_pass(vk)) {
+    if (!create_swapchain_and_fbs(vk, fb_w, fb_h, VK_NULL_HANDLE) || !create_render_pass(vk)) {
         fprintf(stderr, "td3_vk: swapchain/renderpass failed\n");
         td3_vk_destroy(vk);
         return NULL;
@@ -1018,8 +1077,10 @@ td3_vulkan *td3_vk_create(td3_wayland *wl, td3_font_atlas *atlas, const char *sh
         if (!create_buffer(vk, TD3_MAX_LINE_VERTS * sizeof(td3_grid_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->line_vb[i]) ||
             !create_buffer(vk, TD3_MAX_POINT_VERTS * sizeof(td3_grid_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->point_vb[i]) ||
             !create_buffer(vk, TD3_MAX_RECT_VERTS * sizeof(td3_grid_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->rect3d_vb[i]) ||
-            !create_buffer(vk, TD3_MAX_RECT_VERTS * sizeof(td3_grid_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->rect2d_vb[i]) ||
             !create_buffer(vk, TD3_MAX_TEXT_VERTS * sizeof(td3_text_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->text3d_vb[i]) ||
+            !create_buffer(vk, TD3_MAX_RECT_VERTS * sizeof(td3_grid_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->doc2d_rect_vb[i]) ||
+            !create_buffer(vk, TD3_MAX_TEXT_VERTS * sizeof(td3_text_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->doc2d_text_vb[i]) ||
+            !create_buffer(vk, TD3_MAX_RECT_VERTS * sizeof(td3_grid_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->rect2d_vb[i]) ||
             !create_buffer(vk, TD3_MAX_TEXT_VERTS * sizeof(td3_text_vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host_props, true, &vk->text2d_vb[i])) {
             td3_vk_destroy(vk);
             return NULL;
@@ -1050,8 +1111,10 @@ void td3_vk_destroy(td3_vulkan *vk) {
             destroy_buffer(vk, &vk->line_vb[i]);
             destroy_buffer(vk, &vk->point_vb[i]);
             destroy_buffer(vk, &vk->rect3d_vb[i]);
-            destroy_buffer(vk, &vk->rect2d_vb[i]);
             destroy_buffer(vk, &vk->text3d_vb[i]);
+            destroy_buffer(vk, &vk->doc2d_rect_vb[i]);
+            destroy_buffer(vk, &vk->doc2d_text_vb[i]);
+            destroy_buffer(vk, &vk->rect2d_vb[i]);
             destroy_buffer(vk, &vk->text2d_vb[i]);
         }
         if (vk->ds_pool) vkDestroyDescriptorPool(vk->device, vk->ds_pool, NULL);
@@ -1059,6 +1122,7 @@ void td3_vk_destroy(td3_vulkan *vk) {
         if (vk->atlas_view) vkDestroyImageView(vk->device, vk->atlas_view, NULL);
         if (vk->atlas_image) vkDestroyImage(vk->device, vk->atlas_image, NULL);
         if (vk->atlas_mem) vkFreeMemory(vk->device, vk->atlas_mem, NULL);
+        if (vk->text3d_pipeline) vkDestroyPipeline(vk->device, vk->text3d_pipeline, NULL);
         if (vk->text_pipeline) vkDestroyPipeline(vk->device, vk->text_pipeline, NULL);
         if (vk->tri2d_pipeline) vkDestroyPipeline(vk->device, vk->tri2d_pipeline, NULL);
         if (vk->tri3d_pipeline) vkDestroyPipeline(vk->device, vk->tri3d_pipeline, NULL);
@@ -1078,10 +1142,13 @@ void td3_vk_destroy(td3_vulkan *vk) {
 }
 
 bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas, const td3_frame_data *frame) {
-    if (td3_wl_consume_resize(wl)) {
+    if (td3_wl_consume_resize(wl) || vk->swapchain == VK_NULL_HANDLE) {
         if (!recreate_swapchain(vk, wl)) {
             return false;
         }
+    }
+    if (vk->swapchain == VK_NULL_HANDLE || vk->swap_extent.width == 0 || vk->swap_extent.height == 0) {
+        return true;
     }
 
     uint32_t fi = vk->frame_idx;
@@ -1090,6 +1157,7 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
     if (td3_font_atlas_dirty(atlas)) {
         vkDeviceWaitIdle(vk->device);
         if (!upload_atlas(vk, atlas)) {
+            fprintf(stderr, "td3_vk: upload_atlas failed\n");
             return false;
         }
     }
@@ -1100,6 +1168,7 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
         return recreate_swapchain(vk, wl);
     }
     if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) {
+        fprintf(stderr, "td3_vk: vkAcquireNextImageKHR failed (%d)\n", (int)res);
         return false;
     }
 
@@ -1109,15 +1178,19 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
     size_t line_n = frame->line_vert_count < TD3_MAX_LINE_VERTS ? frame->line_vert_count : TD3_MAX_LINE_VERTS;
     size_t pt_n = frame->point_vert_count < TD3_MAX_POINT_VERTS ? frame->point_vert_count : TD3_MAX_POINT_VERTS;
     size_t r3_n = frame->rect3d_vert_count < TD3_MAX_RECT_VERTS ? frame->rect3d_vert_count : TD3_MAX_RECT_VERTS;
-    size_t r2_n = frame->rect2d_vert_count < TD3_MAX_RECT_VERTS ? frame->rect2d_vert_count : TD3_MAX_RECT_VERTS;
     size_t t3_n = frame->text3d_vert_count < TD3_MAX_TEXT_VERTS ? frame->text3d_vert_count : TD3_MAX_TEXT_VERTS;
+    size_t dr_n = frame->doc2d_rect_count < TD3_MAX_RECT_VERTS ? frame->doc2d_rect_count : TD3_MAX_RECT_VERTS;
+    size_t dt_n = frame->doc2d_text_count < TD3_MAX_TEXT_VERTS ? frame->doc2d_text_count : TD3_MAX_TEXT_VERTS;
+    size_t r2_n = frame->rect2d_vert_count < TD3_MAX_RECT_VERTS ? frame->rect2d_vert_count : TD3_MAX_RECT_VERTS;
     size_t t2_n = frame->text2d_vert_count < TD3_MAX_TEXT_VERTS ? frame->text2d_vert_count : TD3_MAX_TEXT_VERTS;
 
     if (line_n > 0) memcpy(vk->line_vb[fi].mapped, frame->line_verts, line_n * sizeof(td3_grid_vertex));
     if (pt_n > 0) memcpy(vk->point_vb[fi].mapped, frame->point_verts, pt_n * sizeof(td3_grid_vertex));
     if (r3_n > 0) memcpy(vk->rect3d_vb[fi].mapped, frame->rect3d_verts, r3_n * sizeof(td3_grid_vertex));
-    if (r2_n > 0) memcpy(vk->rect2d_vb[fi].mapped, frame->rect2d_verts, r2_n * sizeof(td3_grid_vertex));
     if (t3_n > 0) memcpy(vk->text3d_vb[fi].mapped, frame->text3d_verts, t3_n * sizeof(td3_text_vertex));
+    if (dr_n > 0) memcpy(vk->doc2d_rect_vb[fi].mapped, frame->doc2d_rects, dr_n * sizeof(td3_grid_vertex));
+    if (dt_n > 0) memcpy(vk->doc2d_text_vb[fi].mapped, frame->doc2d_text, dt_n * sizeof(td3_text_vertex));
+    if (r2_n > 0) memcpy(vk->rect2d_vb[fi].mapped, frame->rect2d_verts, r2_n * sizeof(td3_grid_vertex));
     if (t2_n > 0) memcpy(vk->text2d_vb[fi].mapped, frame->text2d_verts, t2_n * sizeof(td3_text_vertex));
 
     VkCommandBuffer cmd = vk->cmd_bufs[fi];
@@ -1139,7 +1212,10 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
     };
     vkCmdBeginRenderPass(cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
 
-    VkViewport viewport = {
+    uint32_t sx = frame->split_x;
+    if (sx >= vk->swap_extent.width) sx = 0;
+
+    VkViewport full_vp = {
         .x = 0.0f,
         .y = 0.0f,
         .width = (float)vk->swap_extent.width,
@@ -1147,11 +1223,36 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
         .minDepth = 0.0f,
         .maxDepth = 1.0f,
     };
-    VkRect2D scissor = {{0, 0}, vk->swap_extent};
-    vkCmdSetViewport(cmd, 0, 1, &viewport);
-    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    VkRect2D full_sc = {{0, 0}, vk->swap_extent};
+
+    VkViewport vp3d = {
+        .x = (float)sx,
+        .y = 0.0f,
+        .width = (float)(vk->swap_extent.width - sx),
+        .height = (float)vk->swap_extent.height,
+        .minDepth = 0.0f,
+        .maxDepth = 1.0f,
+    };
+    VkRect2D sc3d = {{(int32_t)sx, 0}, {vk->swap_extent.width - sx, vk->swap_extent.height}};
+    vkCmdSetViewport(cmd, 0, 1, &vp3d);
+    vkCmdSetScissor(cmd, 0, 1, &sc3d);
 
     VkDeviceSize zero = 0;
+
+    if (r3_n > 0) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->tri3d_pipeline);
+        vkCmdPushConstants(cmd, vk->line_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(td3_mat4), &frame->view_proj);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vk->rect3d_vb[fi].buf, &zero);
+        vkCmdDraw(cmd, (uint32_t)r3_n, 1, 0, 0);
+    }
+
+    if (t3_n > 0) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->text3d_pipeline);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->text_pipe_layout, 0, 1, &vk->tex_ds, 0, NULL);
+        vkCmdPushConstants(cmd, vk->text_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(td3_mat4), &frame->view_proj);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &vk->text3d_vb[fi].buf, &zero);
+        vkCmdDraw(cmd, (uint32_t)t3_n, 1, 0, 0);
+    }
 
     if (line_n > 0) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->line_pipeline);
@@ -1167,20 +1268,30 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
         vkCmdDraw(cmd, (uint32_t)pt_n, 1, 0, 0);
     }
 
-    if (r3_n > 0) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->tri3d_pipeline);
-        vkCmdPushConstants(cmd, vk->line_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(td3_mat4), &frame->view_proj);
-        vkCmdBindVertexBuffers(cmd, 0, 1, &vk->rect3d_vb[fi].buf, &zero);
-        vkCmdDraw(cmd, (uint32_t)r3_n, 1, 0, 0);
+    /* Left pane 2D document (clipped to [0, split_x)) */
+    if (sx > 0 && (dr_n > 0 || dt_n > 0)) {
+        VkRect2D sc_left = {{0, 0}, {sx, vk->swap_extent.height}};
+        vkCmdSetViewport(cmd, 0, 1, &full_vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc_left);
+
+        if (dr_n > 0) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->tri2d_pipeline);
+            vkCmdPushConstants(cmd, vk->line_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(td3_mat4), &frame->hud_proj);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vk->doc2d_rect_vb[fi].buf, &zero);
+            vkCmdDraw(cmd, (uint32_t)dr_n, 1, 0, 0);
+        }
+        if (dt_n > 0) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->text_pipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->text_pipe_layout, 0, 1, &vk->tex_ds, 0, NULL);
+            vkCmdPushConstants(cmd, vk->text_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(td3_mat4), &frame->hud_proj);
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vk->doc2d_text_vb[fi].buf, &zero);
+            vkCmdDraw(cmd, (uint32_t)dt_n, 1, 0, 0);
+        }
     }
 
-    if (t3_n > 0) {
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->text_pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->text_pipe_layout, 0, 1, &vk->tex_ds, 0, NULL);
-        vkCmdPushConstants(cmd, vk->text_pipe_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(td3_mat4), &frame->view_proj);
-        vkCmdBindVertexBuffers(cmd, 0, 1, &vk->text3d_vb[fi].buf, &zero);
-        vkCmdDraw(cmd, (uint32_t)t3_n, 1, 0, 0);
-    }
+    /* Full-window overlay (divider + HUD) */
+    vkCmdSetViewport(cmd, 0, 1, &full_vp);
+    vkCmdSetScissor(cmd, 0, 1, &full_sc);
 
     if (r2_n > 0) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk->tri2d_pipeline);
@@ -1211,7 +1322,9 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
         .signalSemaphoreCount = 1,
         .pSignalSemaphores = &vk->render_done[fi],
     };
-    if (vkQueueSubmit(vk->graphics_queue, 1, &si, vk->in_flight[fi]) != VK_SUCCESS) {
+    VkResult sub_res = vkQueueSubmit(vk->graphics_queue, 1, &si, vk->in_flight[fi]);
+    if (sub_res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: vkQueueSubmit failed (%d)\n", (int)sub_res);
         return false;
     }
 
@@ -1228,6 +1341,9 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
         if (!recreate_swapchain(vk, wl)) {
             return false;
         }
+    } else if (res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: vkQueuePresentKHR failed (%d)\n", (int)res);
+        return false;
     }
 
     vk->frame_idx = (fi + 1u) % TD3_MAX_FRAMES_IN_FLIGHT;

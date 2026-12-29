@@ -95,6 +95,18 @@ target_include_directories(td3_doc PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_compile_options(td3_doc PRIVATE ${TD3_WARNINGS})
 target_link_libraries(td3_doc PUBLIC td3_core td3_text)
 
+# Headless semantic engine library (corpus, llama-server client, cache, UMAP)
+find_package(Threads REQUIRED)
+add_library(td3_sem STATIC
+    src/sem/td3_corpus.c
+    src/sem/td3_embed.c
+    src/sem/td3_cache.c
+    src/sem/td3_umap.c
+)
+target_include_directories(td3_sem PUBLIC "${CMAKE_SOURCE_DIR}/src")
+target_compile_options(td3_sem PRIVATE ${TD3_WARNINGS})
+target_link_libraries(td3_sem PUBLIC td3_core td3_doc Threads::Threads m)
+
 # GLSL -> SPIR-V shader compilation
 set(SHADER_OUT_DIR "${CMAKE_BINARY_DIR}/shaders")
 file(MAKE_DIRECTORY "${SHADER_OUT_DIR}")
@@ -136,6 +148,7 @@ target_link_libraries(td3 PRIVATE
     td3_core
     td3_text
     td3_doc
+    td3_sem
     td3_wl_protocols
     PkgConfig::WAYLAND_CLIENT
     PkgConfig::XKBCOMMON
@@ -175,3 +188,9 @@ target_include_directories(test_layout PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAK
 target_compile_options(test_layout PRIVATE ${TD3_WARNINGS})
 target_link_libraries(test_layout PRIVATE td3_doc)
 add_test(NAME test_layout COMMAND test_layout)
+
+add_executable(test_sem tests/test_sem.c)
+target_include_directories(test_sem PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(test_sem PRIVATE ${TD3_WARNINGS})
+target_link_libraries(test_sem PRIVATE td3_sem)
+add_test(NAME test_sem COMMAND test_sem)

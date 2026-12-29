@@ -1,0 +1,218 @@
+#include "core/td3_mem.h"
+#include "sem/td3_cache.h"
+#include "sem/td3_corpus.h"
+#include "sem/td3_embed.h"
+#include "sem/td3_umap.h"
+#include "test_common.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void write_text_file(const char *path, const char *content) {
+    FILE *f = fopen(path, "wb");
+    TD3_ASSERT(f != NULL);
+    if (!f) return;
+    fwrite(content, 1, strlen(content), f);
+    fclose(f);
+}
+
+static void test_corpus_cache_and_knn(void) {
+    char tmpl[] = "/tmp/td3_test_sem_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TD3_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    char p[512];
+    snprintf(p, sizeof(p), "%s/alpha.md", dir);
+    write_text_file(p,
+        "---\nuuid: uuid-alpha\ntitle: Alpha Note\ncontext: alpha.md\ntags: [math]\n---\n"
+        "# Alpha Note\n\nLinear algebra and eigenvalues with [[uuid-beta]] and [[Gamma Note]].\n");
+
+    snprintf(p, sizeof(p), "%s/beta.md", dir);
+    write_text_file(p,
+        "---\nuuid: uuid-beta\ntitle: Beta Note\ncontext: beta.md\n---\n"
+        "# Beta Note\n\n## Section One\n\n"
+        "Vulkan graphics pipelines and shaders for 3D visualization.\n\n"
+        "## Section Two\n\n"
+        "More details on Wayland swapchains and fractional scaling.\n");
+
+    snprintf(p, sizeof(p), "%s/gamma.md", dir);
+    write_text_file(p,
+        "---\nuuid: uuid-gamma\ntitle: Gamma Note\ncontext: gamma.md\n---\n"
+        "# Gamma Note\n\nMarkdown parsing and LaTeX equation layout.\n");
+
+    /* Scan with small max_chunk_chars so beta.md splits into >= 2 chunks */
+    td3_corpus *c = td3_corpus_scan(dir, 0, 120u);
+    TD3_ASSERT(c != NULL);
+    TD3_ASSERT_EQ(c->doc_count, 3);
+    TD3_ASSERT(c->node_count >= 4);
+
+    /* Wikilink resolution */
+    TD3_ASSERT(td3_corpus_resolve_wikilink(c, "uuid-beta") >= 0);
+    TD3_ASSERT(td3_corpus_resolve_wikilink(c, "Gamma Note") >= 0);
+    TD3_ASSERT(td3_corpus_resolve_wikilink(c, "nonexistent-note") == -1);
+
+    /* Mock embeddings */
+    td3_embed_provider *emb = td3_embed_mock_create(32u);
+    uint32_t dim = 32u;
+    TD3_ASSERT(td3_corpus_alloc_embeddings(c, dim));
+    for (size_t i = 0; i < c->node_count; ++i) {
+        size_t tlen = 0;
+        char *txt = td3_corpus_read_chunk_text(c, i, &tlen);
+        TD3_ASSERT(txt != NULL);
+        const char *arr[1] = {txt};
+        size_t lens[1] = {tlen};
+        TD3_ASSERT(td3_embed_batch(emb, arr, lens, 1u, c->embeddings + i * dim, &dim));
+        td3_free(txt);
+    }
+
+    /* Set fake 3D positions & save binary cache */
+    for (size_t i = 0; i < c->node_count; ++i) {
+        c->nodes[i].pos3d = (td3_vec3){(float)i + 1.0f, 2.0f, -1.0f};
+        c->nodes[i].cluster_id = (uint32_t)(i % 3);
+    }
+    char cache_file[512];
+    snprintf(cache_file, sizeof(cache_file), "%s/cache.td3cache", dir);
+    TD3_ASSERT(td3_cache_save(cache_file, c));
+
+    /* Reload into fresh corpus and verify cache hit */
+    td3_corpus *c2 = td3_corpus_scan(dir, 0, 120u);
+    bool *mask = NULL;
+    bool has_layout = false;
+    size_t matched = td3_cache_load_merge(cache_file, c2, &mask, &has_layout);
+    TD3_ASSERT_EQ(matched, c->node_count);
+    TD3_ASSERT(has_layout);
+    TD3_ASSERT_NEAR(c2->nodes[0].pos3d.x, 1.0f, 1e-5);
+    td3_free(mask);
+
+    /* Exact k-NN check */
+    size_t nn_idx[2];
+    float nn_sim[2];
+    size_t got = td3_knn_search(c2->embeddings, c2->node_count, c2->embed_dim,
+                                c2->embeddings, 2u, 0u, nn_idx, nn_sim);
+    TD3_ASSERT_EQ(got, 2);
+    TD3_ASSERT(nn_sim[0] >= nn_sim[1]);
+
+    td3_embed_destroy(emb);
+    td3_corpus_destroy(c2);
+    td3_corpus_destroy(c);
+
+    /* Clean up temp dir */
+    snprintf(p, sizeof(p), "%s/alpha.md", dir); remove(p);
+    snprintf(p, sizeof(p), "%s/beta.md", dir); remove(p);
+    snprintf(p, sizeof(p), "%s/gamma.md", dir); remove(p);
+    remove(cache_file);
+    rmdir(dir);
+}
+
+static void test_umap_clusters(void) {
+    const size_t per_cluster = 12u;
+    const size_t n = per_cluster * 3u;
+    const uint32_t dim = 16u;
+    float *embs = (float *)td3_calloc(n * dim, sizeof(float));
+
+    uint32_t rng = 0x55AA1122u;
+    for (size_t i = 0; i < n; ++i) {
+        size_t c = i / per_cluster;
+        float *v = embs + i * dim;
+        for (uint32_t d = 0; d < dim; ++d) {
+            rng = rng * 1664525u + 1013904223u;
+            v[d] = (((float)(rng & 0xFFFFu) / 32767.5f) - 1.0f) * 0.15f;
+        }
+        v[c * 4u + 0u] += 2.0f;
+        v[c * 4u + 1u] += 2.0f;
+        td3_vec_l2_normalize(v, dim);
+    }
+
+    td3_vec3 *pos = (td3_vec3 *)td3_alloc(n * sizeof(td3_vec3));
+    uint32_t *cls = (uint32_t *)td3_alloc(n * sizeof(uint32_t));
+    TD3_ASSERT(td3_umap_fit_3d(embs, n, dim, 8u, 120u, pos, cls));
+
+    for (size_t i = 0; i < n; ++i) {
+        TD3_ASSERT(isfinite(pos[i].x) && isfinite(pos[i].y) && isfinite(pos[i].z));
+    }
+
+    double intra = 0.0, inter = 0.0;
+    size_t intra_n = 0, inter_n = 0;
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i + 1u; j < n; ++j) {
+            float d = td3_vec3_len(td3_vec3_sub(pos[i], pos[j]));
+            if (i / per_cluster == j / per_cluster) {
+                intra += d;
+                intra_n++;
+            } else {
+                inter += d;
+                inter_n++;
+            }
+        }
+    }
+    TD3_ASSERT(intra / (double)intra_n < inter / (double)inter_n);
+
+    td3_free(cls);
+    td3_free(pos);
+    td3_free(embs);
+}
+
+static void test_oversized_block_and_masked_cache(void) {
+    char tmpl[] = "/tmp/td3_test_big_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TD3_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    char p[512];
+    snprintf(p, sizeof(p), "%s/huge.md", dir);
+    char big[3005];
+    for (int i = 0; i < 3000; ++i) {
+        big[i] = (char)('a' + ((i * 7 + (i / 17)) % 26));
+    }
+    big[3000] = '\0';
+    write_text_file(p, big);
+
+    td3_corpus *c = td3_corpus_scan(dir, 0, 200u);
+    TD3_ASSERT(c != NULL);
+    TD3_ASSERT(c->node_count >= 15);
+    for (size_t i = 0; i < c->node_count; ++i) {
+        size_t span = c->nodes[i].byte_end - c->nodes[i].byte_start;
+        TD3_ASSERT(span > 0 && span <= 200u);
+    }
+
+    TD3_ASSERT(td3_corpus_alloc_embeddings(c, 8u));
+    bool *valid = (bool *)td3_calloc(c->node_count, sizeof(bool));
+    valid[0] = true;
+    valid[2] = true;
+    char cache_file[512];
+    snprintf(cache_file, sizeof(cache_file), "%s/partial.td3cache", dir);
+    TD3_ASSERT(td3_cache_save_masked(cache_file, c, valid));
+
+    td3_corpus *c2 = td3_corpus_scan(dir, 0, 200u);
+    bool *mask = NULL;
+    bool has_layout = false;
+    size_t matched = td3_cache_load_merge(cache_file, c2, &mask, &has_layout);
+    TD3_ASSERT_EQ(matched, 2);
+    TD3_ASSERT(!has_layout);
+    TD3_ASSERT(mask[0] && !mask[1] && mask[2]);
+
+    td3_free(mask);
+    td3_free(valid);
+    td3_corpus_destroy(c2);
+    td3_corpus_destroy(c);
+
+    remove(p);
+    remove(cache_file);
+    rmdir(dir);
+}
+
+int main(void) {
+    test_corpus_cache_and_knn();
+    test_oversized_block_and_masked_cache();
+    test_umap_clusters();
+    TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
+    TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);
+    if (g_td3_test_failures != 0) return 1;
+    printf("test_sem: OK\n");
+    return 0;
+}

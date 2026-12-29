@@ -111,6 +111,21 @@ void td3_layout_emit_3d(
     size_t *io_text_count
 );
 
+void td3_layout_emit_3d_clipped(
+    const td3_box *root,
+    td3_vec3 origin,
+    td3_vec3 right_axis,
+    td3_vec3 down_axis,
+    float scale,
+    float max_local_y,
+    td3_rect_vert *out_rects,
+    size_t max_rects,
+    size_t *io_rect_count,
+    td3_glyph_vert *out_text,
+    size_t max_text,
+    size_t *io_text_count
+);
+
 bool td3_layout_hit_test(
     const td3_box *root,
     float x,

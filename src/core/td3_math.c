@@ -1,6 +1,7 @@
 #include "core/td3_math.h"
 
 #include <math.h>
+#include <stddef.h>
 
 #define TD3_PI 3.14159265358979323846f
 
@@ -195,5 +196,185 @@ td3_mat4 td3_camera_view(const td3_camera *cam) {
 }
 
 td3_mat4 td3_camera_proj(const td3_camera *cam, float aspect) {
+    return td3_mat4_perspective_vk(cam->fov_y, aspect, cam->near_z, cam->far_z);
+}
+
+td3_quat td3_quat_identity(void) {
+    return (td3_quat){0.0f, 0.0f, 0.0f, 1.0f};
+}
+
+td3_quat td3_quat_normalize(td3_quat q) {
+    float len = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (len < 1e-8f) {
+        return td3_quat_identity();
+    }
+    float inv = 1.0f / len;
+    return (td3_quat){q.x * inv, q.y * inv, q.z * inv, q.w * inv};
+}
+
+td3_quat td3_quat_mul(td3_quat a, td3_quat b) {
+    return (td3_quat){
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    };
+}
+
+td3_quat td3_quat_from_axis_angle(td3_vec3 axis, float angle_rad) {
+    td3_vec3 n = td3_vec3_normalize(axis);
+    float half = angle_rad * 0.5f;
+    float s = sinf(half);
+    return td3_quat_normalize((td3_quat){n.x * s, n.y * s, n.z * s, cosf(half)});
+}
+
+td3_vec3 td3_quat_rotate_vec3(td3_quat q, td3_vec3 v) {
+    td3_vec3 qv = {q.x, q.y, q.z};
+    td3_vec3 t = td3_vec3_scale(td3_vec3_cross(qv, v), 2.0f);
+    return td3_vec3_add(v, td3_vec3_add(td3_vec3_scale(t, q.w), td3_vec3_cross(qv, t)));
+}
+
+td3_quat td3_quat_slerp(td3_quat a, td3_quat b, float t) {
+    float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (dot < 0.0f) {
+        b = (td3_quat){-b.x, -b.y, -b.z, -b.w};
+        dot = -dot;
+    }
+    if (dot > 0.9995f) {
+        return td3_quat_normalize((td3_quat){
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.z + (b.z - a.z) * t,
+            a.w + (b.w - a.w) * t
+        });
+    }
+    float theta0 = acosf(clampf(dot, -1.0f, 1.0f));
+    float theta = theta0 * t;
+    float sin_theta = sinf(theta);
+    float sin_theta0 = sinf(theta0);
+    float s0 = cosf(theta) - dot * sin_theta / sin_theta0;
+    float s1 = sin_theta / sin_theta0;
+    return td3_quat_normalize((td3_quat){
+        a.x * s0 + b.x * s1,
+        a.y * s0 + b.y * s1,
+        a.z * s0 + b.z * s1,
+        a.w * s0 + b.w * s1
+    });
+}
+
+td3_quat td3_quat_look_rotation(td3_vec3 fwd, td3_vec3 up_hint) {
+    td3_vec3 f = td3_vec3_normalize(fwd);
+    if (td3_vec3_len(f) < 1e-6f) {
+        return td3_quat_identity();
+    }
+    td3_vec3 z = td3_vec3_scale(f, -1.0f); /* camera looks down -Z */
+    td3_vec3 x = td3_vec3_cross(up_hint, z);
+    if (td3_vec3_len(x) < 1e-5f) {
+        x = td3_vec3_cross((td3_vec3){1.0f, 0.0f, 0.0f}, z);
+    }
+    x = td3_vec3_normalize(x);
+    td3_vec3 y = td3_vec3_cross(z, x);
+
+    float m00 = x.x, m01 = y.x, m02 = z.x;
+    float m10 = x.y, m11 = y.y, m12 = z.y;
+    float m20 = x.z, m21 = y.z, m22 = z.z;
+    float trace = m00 + m11 + m22;
+    td3_quat q;
+    if (trace > 0.0f) {
+        float s = 0.5f / sqrtf(trace + 1.0f);
+        q.w = 0.25f / s;
+        q.x = (m21 - m12) * s;
+        q.y = (m02 - m20) * s;
+        q.z = (m10 - m01) * s;
+    } else if (m00 > m11 && m00 > m22) {
+        float s = 2.0f * sqrtf(1.0f + m00 - m11 - m22);
+        q.w = (m21 - m12) / s;
+        q.x = 0.25f * s;
+        q.y = (m01 + m10) / s;
+        q.z = (m02 + m20) / s;
+    } else if (m11 > m22) {
+        float s = 2.0f * sqrtf(1.0f + m11 - m00 - m22);
+        q.w = (m02 - m20) / s;
+        q.x = (m01 + m10) / s;
+        q.y = 0.25f * s;
+        q.z = (m12 + m21) / s;
+    } else {
+        float s = 2.0f * sqrtf(1.0f + m22 - m00 - m11);
+        q.w = (m10 - m01) / s;
+        q.x = (m02 + m20) / s;
+        q.y = (m12 + m21) / s;
+        q.z = 0.25f * s;
+    }
+    return td3_quat_normalize(q);
+}
+
+void td3_fly_camera_init(td3_fly_camera *cam, td3_vec3 pos, float yaw, float pitch) {
+    cam->pos = pos;
+    cam->vel = (td3_vec3){0.0f, 0.0f, 0.0f};
+    td3_quat qy = td3_quat_from_axis_angle((td3_vec3){0.0f, 1.0f, 0.0f}, -yaw);
+    td3_quat qp = td3_quat_from_axis_angle((td3_vec3){1.0f, 0.0f, 0.0f}, pitch);
+    cam->ori = td3_quat_normalize(td3_quat_mul(qy, qp));
+    cam->fov_y = 50.0f * (TD3_PI / 180.0f);
+    cam->near_z = 0.08f;
+    cam->far_z = 500.0f;
+}
+
+void td3_fly_camera_basis(const td3_fly_camera *cam, td3_vec3 *out_fwd, td3_vec3 *out_right, td3_vec3 *out_up) {
+    td3_vec3 fwd = td3_vec3_normalize(td3_quat_rotate_vec3(cam->ori, (td3_vec3){0.0f, 0.0f, -1.0f}));
+    td3_vec3 right = td3_vec3_normalize(td3_quat_rotate_vec3(cam->ori, (td3_vec3){1.0f, 0.0f, 0.0f}));
+    td3_vec3 up = td3_vec3_normalize(td3_quat_rotate_vec3(cam->ori, (td3_vec3){0.0f, 1.0f, 0.0f}));
+    if (out_fwd) *out_fwd = fwd;
+    if (out_right) *out_right = right;
+    if (out_up) *out_up = up;
+}
+
+void td3_fly_camera_rotate_local(td3_fly_camera *cam, float dyaw, float dpitch, float droll) {
+    td3_quat qy = td3_quat_from_axis_angle((td3_vec3){0.0f, 1.0f, 0.0f}, -dyaw);
+    td3_quat qp = td3_quat_from_axis_angle((td3_vec3){1.0f, 0.0f, 0.0f}, dpitch);
+    td3_quat qr = td3_quat_from_axis_angle((td3_vec3){0.0f, 0.0f, 1.0f}, -droll);
+    td3_quat delta = td3_quat_mul(td3_quat_mul(qy, qp), qr);
+    cam->ori = td3_quat_normalize(td3_quat_mul(cam->ori, delta));
+}
+
+void td3_fly_camera_look(td3_fly_camera *cam, float dyaw, float dpitch) {
+    td3_fly_camera_rotate_local(cam, dyaw, dpitch, 0.0f);
+}
+
+void td3_fly_camera_orbit_pivot(td3_fly_camera *cam, td3_vec3 pivot, float dyaw, float dpitch) {
+    td3_vec3 right, up;
+    td3_fly_camera_basis(cam, NULL, &right, &up);
+    td3_quat qy = td3_quat_from_axis_angle(up, -dyaw);
+    td3_quat qp = td3_quat_from_axis_angle(right, -dpitch);
+    td3_quat delta = td3_quat_normalize(td3_quat_mul(qy, qp));
+
+    td3_vec3 off = td3_vec3_sub(cam->pos, pivot);
+    cam->pos = td3_vec3_add(pivot, td3_quat_rotate_vec3(delta, off));
+    cam->ori = td3_quat_normalize(td3_quat_mul(delta, cam->ori));
+}
+
+void td3_fly_camera_level_horizon(td3_fly_camera *cam, float alpha) {
+    td3_vec3 fwd;
+    td3_fly_camera_basis(cam, &fwd, NULL, NULL);
+    td3_quat target = td3_quat_look_rotation(fwd, (td3_vec3){0.0f, 1.0f, 0.0f});
+    cam->ori = td3_quat_slerp(cam->ori, target, clampf(alpha, 0.0f, 1.0f));
+}
+
+td3_vec3 td3_fly_camera_ray(const td3_fly_camera *cam, float ndc_x, float ndc_y, float aspect) {
+    td3_vec3 fwd, right, up;
+    td3_fly_camera_basis(cam, &fwd, &right, &up);
+    float tan_half = tanf(cam->fov_y * 0.5f);
+    /* Vulkan NDC has +Y pointing down, so negate ndc_y for world up */
+    td3_vec3 dir = td3_vec3_add(fwd, td3_vec3_scale(right, ndc_x * aspect * tan_half));
+    dir = td3_vec3_add(dir, td3_vec3_scale(up, -ndc_y * tan_half));
+    return td3_vec3_normalize(dir);
+}
+
+td3_mat4 td3_fly_camera_view(const td3_fly_camera *cam) {
+    td3_vec3 fwd, up;
+    td3_fly_camera_basis(cam, &fwd, NULL, &up);
+    return td3_mat4_look_at(cam->pos, td3_vec3_add(cam->pos, fwd), up);
+}
+
+td3_mat4 td3_fly_camera_proj(const td3_fly_camera *cam, float aspect) {
     return td3_mat4_perspective_vk(cam->fov_y, aspect, cam->near_z, cam->far_z);
 }

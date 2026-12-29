@@ -55,6 +55,12 @@ struct td3_wayland {
     bool btn_left;
     bool btn_middle;
     bool btn_right;
+    bool left_dragged;
+    double left_down_x;
+    double left_down_y;
+    uint32_t last_click_time;
+    double last_click_x;
+    double last_click_y;
     double pointer_x;
     double pointer_y;
 
@@ -177,6 +183,9 @@ static void kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct
     td3_wayland *wl = (td3_wayland *)data;
     wl->input.key_w = wl->input.key_a = wl->input.key_s = false;
     wl->input.key_d = wl->input.key_q = wl->input.key_e = false;
+    wl->input.key_shift = wl->input.key_alt = wl->input.key_space = wl->input.key_ctrl = false;
+    wl->input.key_h = false;
+    wl->input.key_page_up = wl->input.key_page_down = false;
 }
 
 static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
@@ -188,10 +197,20 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
     xkb_keysym_t sym = xkb_state_key_get_one_sym(wl->xkb_state, key + 8u);
     switch (sym) {
         case XKB_KEY_Escape:
-            if (pressed) wl->closed = true;
+            if (pressed) wl->input.key_escape = true;
             break;
         case XKB_KEY_Tab:
             if (pressed) wl->input.toggle_mode = true;
+            break;
+        case XKB_KEY_Return:
+        case XKB_KEY_KP_Enter:
+            if (pressed) wl->input.key_enter = true;
+            break;
+        case XKB_KEY_BackSpace:
+            if (pressed) wl->input.key_backspace = true;
+            break;
+        case XKB_KEY_slash:
+            if (pressed) wl->input.key_slash = true;
             break;
         case XKB_KEY_w:
         case XKB_KEY_W:
@@ -221,8 +240,45 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         case XKB_KEY_E:
             wl->input.key_e = pressed;
             break;
+        case XKB_KEY_Shift_L:
+        case XKB_KEY_Shift_R:
+            wl->input.key_shift = pressed;
+            break;
+        case XKB_KEY_Alt_L:
+        case XKB_KEY_Alt_R:
+            wl->input.key_alt = pressed;
+            break;
+        case XKB_KEY_space:
+            wl->input.key_space = pressed;
+            break;
+        case XKB_KEY_Control_L:
+        case XKB_KEY_Control_R:
+            wl->input.key_ctrl = pressed;
+            break;
+        case XKB_KEY_h:
+        case XKB_KEY_H:
+            wl->input.key_h = pressed;
+            break;
+        case XKB_KEY_Page_Up:
+            wl->input.key_page_up = pressed;
+            break;
+        case XKB_KEY_Page_Down:
+            wl->input.key_page_down = pressed;
+            break;
         default:
             break;
+    }
+    if (pressed) {
+        char utf8[16];
+        int n = xkb_state_key_get_utf8(wl->xkb_state, key + 8u, utf8, sizeof(utf8));
+        if (n > 0 && (unsigned char)utf8[0] >= 0x20u && (unsigned char)utf8[0] != 0x7fu) {
+            size_t add = (size_t)n;
+            if (wl->input.text_len + add < sizeof(wl->input.text_buf)) {
+                memcpy(wl->input.text_buf + wl->input.text_len, utf8, add);
+                wl->input.text_len += add;
+                wl->input.text_buf[wl->input.text_len] = '\0';
+            }
+        }
     }
 }
 
@@ -256,6 +312,9 @@ static void ptr_enter(void *data, struct wl_pointer *p, uint32_t serial, struct 
     td3_wayland *wl = (td3_wayland *)data;
     wl->pointer_x = wl_fixed_to_double(sx);
     wl->pointer_y = wl_fixed_to_double(sy);
+    float sc = (float)wl->scale_120 / 120.0f;
+    wl->input.pointer_fb_x = (float)wl->pointer_x * sc;
+    wl->input.pointer_fb_y = (float)wl->pointer_y * sc;
     wl->pointer_valid = true;
 }
 
@@ -275,6 +334,11 @@ static void ptr_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed
         if (wl->btn_left) {
             wl->input.orbit_dx += dx;
             wl->input.orbit_dy += dy;
+            double ddx = nx - wl->left_down_x;
+            double ddy = ny - wl->left_down_y;
+            if (ddx * ddx + ddy * ddy > 25.0) {
+                wl->left_dragged = true;
+            }
         } else if (wl->btn_middle || wl->btn_right) {
             wl->input.pan_dx += dx;
             wl->input.pan_dy += dy;
@@ -282,15 +346,44 @@ static void ptr_motion(void *data, struct wl_pointer *p, uint32_t time, wl_fixed
     }
     wl->pointer_x = nx;
     wl->pointer_y = ny;
+    float sc = (float)wl->scale_120 / 120.0f;
+    wl->input.pointer_fb_x = (float)nx * sc;
+    wl->input.pointer_fb_y = (float)ny * sc;
     wl->pointer_valid = true;
 }
 
 static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
     td3_wayland *wl = (td3_wayland *)data;
     bool pressed = (state == WL_POINTER_BUTTON_STATE_PRESSED);
-    if (button == BTN_LEFT_CODE) wl->btn_left = pressed;
-    else if (button == BTN_MIDDLE_CODE) wl->btn_middle = pressed;
-    else if (button == BTN_RIGHT_CODE) wl->btn_right = pressed;
+    if (button == BTN_LEFT_CODE) {
+        if (pressed) {
+            wl->left_down_x = wl->pointer_x;
+            wl->left_down_y = wl->pointer_y;
+            wl->left_dragged = false;
+        } else if (wl->btn_left && !wl->left_dragged) {
+            float sc = (float)wl->scale_120 / 120.0f;
+            wl->input.click_event = true;
+            wl->input.click_x = (float)wl->pointer_x * sc;
+            wl->input.click_y = (float)wl->pointer_y * sc;
+            double dcx = wl->pointer_x - wl->last_click_x;
+            double dcy = wl->pointer_y - wl->last_click_y;
+            if (wl->last_click_time != 0u &&
+                (time - wl->last_click_time) <= 350u &&
+                (dcx * dcx + dcy * dcy) <= 100.0) {
+                wl->input.double_click = true;
+                wl->last_click_time = 0u;
+            } else {
+                wl->last_click_time = time;
+                wl->last_click_x = wl->pointer_x;
+                wl->last_click_y = wl->pointer_y;
+            }
+        }
+        wl->btn_left = pressed;
+    } else if (button == BTN_MIDDLE_CODE) {
+        wl->btn_middle = pressed;
+    } else if (button == BTN_RIGHT_CODE) {
+        wl->btn_right = pressed;
+    }
 }
 
 static void ptr_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value) {
@@ -526,4 +619,12 @@ void td3_wl_consume_input(td3_wayland *wl, td3_wl_input *out_input) {
     wl->input.pan_dy = 0.0f;
     wl->input.scroll_dy = 0.0f;
     wl->input.toggle_mode = false;
+    wl->input.key_enter = false;
+    wl->input.key_slash = false;
+    wl->input.key_backspace = false;
+    wl->input.key_escape = false;
+    wl->input.click_event = false;
+    wl->input.double_click = false;
+    wl->input.text_len = 0;
+    wl->input.text_buf[0] = '\0';
 }

@@ -2,6 +2,7 @@
 #define TD3_WAYLAND_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct wl_display;
@@ -12,7 +13,20 @@ typedef struct td3_wl_input {
     float pan_dx, pan_dy;
     float scroll_dy;
     bool key_w, key_a, key_s, key_d, key_q, key_e;
+    bool key_shift, key_alt, key_space, key_ctrl;
+    bool key_h;
+    bool key_page_up, key_page_down;
     bool toggle_mode;
+    bool key_enter;
+    bool key_slash;
+    bool key_backspace;
+    bool key_escape;
+    bool click_event;
+    bool double_click;
+    float click_x, click_y;
+    float pointer_fb_x, pointer_fb_y;
+    char text_buf[64];
+    size_t text_len;
 } td3_wl_input;
 
 typedef struct td3_wayland td3_wayland;

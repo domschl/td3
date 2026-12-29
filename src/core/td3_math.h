@@ -53,4 +53,37 @@ td3_vec3 td3_camera_position(const td3_camera *cam);
 td3_mat4 td3_camera_view(const td3_camera *cam);
 td3_mat4 td3_camera_proj(const td3_camera *cam, float aspect);
 
+/* Unit quaternion (x, y, z, w) */
+typedef struct td3_quat {
+    float x, y, z, w;
+} td3_quat;
+
+td3_quat td3_quat_identity(void);
+td3_quat td3_quat_normalize(td3_quat q);
+td3_quat td3_quat_mul(td3_quat a, td3_quat b);
+td3_quat td3_quat_from_axis_angle(td3_vec3 axis, float angle_rad);
+td3_vec3 td3_quat_rotate_vec3(td3_quat q, td3_vec3 v);
+td3_quat td3_quat_slerp(td3_quat a, td3_quat b, float t);
+td3_quat td3_quat_look_rotation(td3_vec3 fwd, td3_vec3 up_hint);
+
+/* True 6-DOF Quaternion Spaceship camera */
+typedef struct td3_fly_camera {
+    td3_vec3 pos;
+    td3_vec3 vel;
+    td3_quat ori;
+    float fov_y;
+    float near_z;
+    float far_z;
+} td3_fly_camera;
+
+void     td3_fly_camera_init(td3_fly_camera *cam, td3_vec3 pos, float yaw, float pitch);
+void     td3_fly_camera_basis(const td3_fly_camera *cam, td3_vec3 *out_fwd, td3_vec3 *out_right, td3_vec3 *out_up);
+void     td3_fly_camera_rotate_local(td3_fly_camera *cam, float dyaw, float dpitch, float droll);
+void     td3_fly_camera_look(td3_fly_camera *cam, float dyaw, float dpitch);
+void     td3_fly_camera_orbit_pivot(td3_fly_camera *cam, td3_vec3 pivot, float dyaw, float dpitch);
+void     td3_fly_camera_level_horizon(td3_fly_camera *cam, float alpha);
+td3_vec3 td3_fly_camera_ray(const td3_fly_camera *cam, float ndc_x, float ndc_y, float aspect);
+td3_mat4 td3_fly_camera_view(const td3_fly_camera *cam);
+td3_mat4 td3_fly_camera_proj(const td3_fly_camera *cam, float aspect);
+
 #endif /* TD3_MATH_H */

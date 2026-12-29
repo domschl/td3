@@ -8,15 +8,15 @@ static const td3_vec4 COL_TEXT       = {0.90f, 0.92f, 0.95f, 1.0f};
 static const td3_vec4 COL_HEADING    = {0.96f, 0.97f, 1.00f, 1.0f};
 static const td3_vec4 COL_MUTED      = {0.58f, 0.64f, 0.72f, 1.0f};
 static const td3_vec4 COL_CODE       = {0.82f, 0.90f, 0.78f, 1.0f};
-static const td3_vec4 COL_CODE_BG    = {0.10f, 0.12f, 0.16f, 0.96f};
+static const td3_vec4 COL_CODE_BG    = {0.10f, 0.12f, 0.16f, 1.0f};
 static const td3_vec4 COL_MATH       = {0.94f, 0.88f, 0.72f, 1.0f};
-static const td3_vec4 COL_MATH_BG    = {0.09f, 0.11f, 0.15f, 0.85f};
+static const td3_vec4 COL_MATH_BG    = {0.09f, 0.11f, 0.15f, 1.0f};
 static const td3_vec4 COL_LINK       = {0.42f, 0.72f, 0.98f, 1.0f};
 static const td3_vec4 COL_WIKILINK   = {0.62f, 0.56f, 0.98f, 1.0f};
 static const td3_vec4 COL_RULE       = {0.32f, 0.37f, 0.45f, 1.0f};
 static const td3_vec4 COL_QUOTE_BAR  = {0.40f, 0.58f, 0.85f, 1.0f};
-static const td3_vec4 COL_TBL_HDR_BG = {0.13f, 0.16f, 0.22f, 0.95f};
-static const td3_vec4 COL_CARD_BG    = {0.075f, 0.090f, 0.118f, 0.96f};
+static const td3_vec4 COL_TBL_HDR_BG = {0.13f, 0.16f, 0.22f, 1.0f};
+static const td3_vec4 COL_CARD_BG    = {0.075f, 0.090f, 0.118f, 1.0f};
 
 static td3_box *new_box(td3_arena *arena, td3_box_kind kind) {
     td3_box *b = (td3_box *)td3_arena_alloc(arena, sizeof(*b), _Alignof(td3_box));
@@ -930,6 +930,8 @@ typedef struct emit_ctx {
     td3_glyph_vert *text;
     size_t max_text;
     size_t *text_count;
+
+    float max_local_y; /* 0 = unlimited */
 } emit_ctx;
 
 static td3_vec3 map_pt(const emit_ctx *ctx, float lx, float ly, float z_layer) {
@@ -960,22 +962,33 @@ static void emit_quad_rect(const emit_ctx *ctx, float x0, float y0, float x1, fl
 static void emit_box(const emit_ctx *ctx, const td3_box *b, float px, float py, int depth) {
     float x = px + b->x;
     float y = py + b->y;
+    if (ctx->max_local_y > 0.0f && y > ctx->max_local_y && depth > 0) {
+        return;
+    }
 
     if (b->has_bg) {
         float top = y;
         float bot = y + b->height + b->depth;
+        if (ctx->max_local_y > 0.0f && bot > ctx->max_local_y) {
+            bot = ctx->max_local_y;
+        }
         float bg_layer = (depth == 0) ? 0.0f : 1.0f;
-        emit_quad_rect(ctx, x - b->bg_pad_x, top - b->bg_pad_y,
-                       x + b->width + b->bg_pad_x, bot + b->bg_pad_y, b->bg_color, bg_layer);
+        if (bot > top) {
+            emit_quad_rect(ctx, x - b->bg_pad_x, top - b->bg_pad_y,
+                           x + b->width + b->bg_pad_x, bot + b->bg_pad_y, b->bg_color, bg_layer);
+        }
     }
 
     if (b->kind == TD3_BOX_RULE) {
-        emit_quad_rect(ctx, x, y, x + b->width, y + b->height + b->depth, b->color, 2.0f);
+        float bot = y + b->height + b->depth;
+        if (ctx->max_local_y > 0.0f && bot > ctx->max_local_y) return;
+        emit_quad_rect(ctx, x, y, x + b->width, bot, b->color, 2.0f);
         return;
     }
 
     if (b->kind == TD3_BOX_GLYPH_RUN) {
         float base_y = y + b->height;
+        if (ctx->max_local_y > 0.0f && base_y + b->depth > ctx->max_local_y) return;
         for (size_t g = 0; g < b->glyph_count; ++g) {
             const td3_shaped_glyph *sg = &b->glyphs[g];
             if (sg->w <= 0.0f || sg->h <= 0.0f) continue;
@@ -1034,12 +1047,13 @@ void td3_layout_emit_2d(
     emit_box(&ctx, root, 0.0f, 0.0f, 0);
 }
 
-void td3_layout_emit_3d(
+void td3_layout_emit_3d_clipped(
     const td3_box *root,
     td3_vec3 origin,
     td3_vec3 right_axis,
     td3_vec3 down_axis,
     float scale,
+    float max_local_y,
     td3_rect_vert *out_rects,
     size_t max_rects,
     size_t *io_rect_count,
@@ -1062,8 +1076,27 @@ void td3_layout_emit_3d(
         .text = out_text,
         .max_text = max_text,
         .text_count = io_text_count,
+        .max_local_y = max_local_y,
     };
     emit_box(&ctx, root, 0.0f, 0.0f, 0);
+}
+
+void td3_layout_emit_3d(
+    const td3_box *root,
+    td3_vec3 origin,
+    td3_vec3 right_axis,
+    td3_vec3 down_axis,
+    float scale,
+    td3_rect_vert *out_rects,
+    size_t max_rects,
+    size_t *io_rect_count,
+    td3_glyph_vert *out_text,
+    size_t max_text,
+    size_t *io_text_count
+) {
+    td3_layout_emit_3d_clipped(root, origin, right_axis, down_axis, scale, 0.0f,
+                               out_rects, max_rects, io_rect_count,
+                               out_text, max_text, io_text_count);
 }
 
 static bool hit_test_inner(const td3_box *b, float px, float py, float tx, float ty, uint32_t *out_off) {
