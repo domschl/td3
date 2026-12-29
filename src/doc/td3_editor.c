@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static void edit_op_free(td3_edit_op *op) {
@@ -495,4 +496,139 @@ bool td3_editor_save_atomic(td3_editor *ed) {
     }
     ed->dirty = false;
     return true;
+}
+
+void td3_generate_uuid_v4(char out[37]) {
+    unsigned char b[16];
+    bool got = false;
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+        if (fread(b, 1u, 16u, f) == 16u) got = true;
+        fclose(f);
+    }
+    if (!got) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t s = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec * 1000003ull) ^ ((uint64_t)getpid() << 17);
+        for (size_t i = 0; i < 16u; ++i) {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            b[i] = (unsigned char)((s * 2685821657736338717ull) >> 56);
+        }
+    }
+    b[6] = (unsigned char)((b[6] & 0x0Fu) | 0x40u); /* version 4 */
+    b[8] = (unsigned char)((b[8] & 0x3Fu) | 0x80u); /* variant 10xx */
+    snprintf(out, 37u,
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+             b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+}
+
+void td3_format_timestamp_iso8601(char out[40]) {
+    time_t t = time(NULL);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    char base[32];
+    char tz[16];
+    strftime(base, sizeof(base), "%Y-%m-%dT%H:%M:%S", &lt);
+    strftime(tz, sizeof(tz), "%z", &lt); /* e.g. +0100 */
+    if (strlen(tz) == 5u) {
+        snprintf(out, 40u, "%.19s%.3s:%.2s", base, tz, tz + 3u);
+    } else {
+        snprintf(out, 40u, "%.19sZ", base);
+    }
+}
+
+static char *replace_all_tokens(
+    const char *src,
+    size_t src_len,
+    const char *const *keys,
+    const char *const *vals,
+    size_t count,
+    size_t *out_len
+) {
+    size_t cap = src_len + 128u;
+    size_t len = 0;
+    char *buf = (char *)td3_alloc(cap);
+
+    size_t i = 0;
+    while (i < src_len) {
+        bool matched = false;
+        for (size_t k = 0; k < count; ++k) {
+            size_t kl = strlen(keys[k]);
+            if (i + kl <= src_len && memcmp(src + i, keys[k], kl) == 0) {
+                const char *v = vals[k] ? vals[k] : "";
+                size_t vl = strlen(v);
+                if (len + vl + 1u > cap) {
+                    while (cap < len + vl + 1u) cap *= 2u;
+                    buf = (char *)td3_realloc(buf, cap);
+                }
+                if (vl > 0) memcpy(buf + len, v, vl);
+                len += vl;
+                i += kl;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            if (len + 2u > cap) {
+                cap *= 2u;
+                buf = (char *)td3_realloc(buf, cap);
+            }
+            buf[len++] = src[i++];
+        }
+    }
+    buf[len] = '\0';
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+char *td3_render_doc_template(
+    const char *template_path,
+    const char *rel_dir,
+    const char *title,
+    size_t *out_len
+) {
+    char *tmpl = NULL;
+    size_t tlen = 0;
+    if (template_path && template_path[0]) {
+        FILE *f = fopen(template_path, "rb");
+        if (f) {
+            if (fseek(f, 0, SEEK_END) == 0) {
+                long sz = ftell(f);
+                if (sz > 0 && sz < 1024L * 1024L) {
+                    rewind(f);
+                    tmpl = (char *)td3_alloc((size_t)sz + 1u);
+                    tlen = fread(tmpl, 1u, (size_t)sz, f);
+                    tmpl[tlen] = '\0';
+                }
+            }
+            fclose(f);
+        }
+    }
+
+    if (!tmpl) {
+        const char *t = (title && title[0]) ? title : "Untitled";
+        size_t need = strlen(t) + 8u;
+        char *fb = (char *)td3_alloc(need);
+        int wn = snprintf(fb, need, "# %s\n\n", t);
+        if (out_len) *out_len = wn > 0 ? (size_t)wn : 0u;
+        return fb;
+    }
+
+    char uuid[37];
+    char ts[40];
+    td3_generate_uuid_v4(uuid);
+    td3_format_timestamp_iso8601(ts);
+    const char *keys[4] = {"{{rel-path}}", "{{timestamp}}", "{{uuid}}", "{{title}}"};
+    const char *vals[4] = {
+        rel_dir ? rel_dir : "",
+        ts,
+        uuid,
+        (title && title[0]) ? title : "Untitled"
+    };
+    char *res = replace_all_tokens(tmpl, tlen, keys, vals, 4u, out_len);
+    td3_free(tmpl);
+    return res;
 }

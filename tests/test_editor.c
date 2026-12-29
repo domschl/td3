@@ -75,9 +75,43 @@ static void test_atomic_save(void) {
     remove(path);
 }
 
+static void test_template_rendering(void) {
+    char uuid[37];
+    td3_generate_uuid_v4(uuid);
+    TD3_ASSERT_EQ(strlen(uuid), 36u);
+    TD3_ASSERT(uuid[8] == '-' && uuid[13] == '-' && uuid[14] == '4' && uuid[18] == '-' && uuid[23] == '-');
+
+    char ts[40];
+    td3_format_timestamp_iso8601(ts);
+    TD3_ASSERT(strlen(ts) >= 20u && ts[4] == '-' && ts[7] == '-' && ts[10] == 'T');
+
+    char tpath[] = "/tmp/td3_tmpl_test_XXXXXX";
+    int fd = mkstemp(tpath);
+    TD3_ASSERT(fd >= 0);
+    if (fd < 0) return;
+    const char *tmpl = "---\ncontext: {{rel-path}}\ncreation_date: '{{timestamp}}'\nuuid: {{uuid}}\n---\n\n# {{title}}\n";
+    (void)write(fd, tmpl, strlen(tmpl));
+    close(fd);
+
+    size_t rlen = 0;
+    char *rendered = td3_render_doc_template(tpath, "Notes/Personal", "My Note", &rlen);
+    TD3_ASSERT(rendered != NULL && rlen > 0);
+    TD3_ASSERT(strstr(rendered, "context: Notes/Personal") != NULL);
+    TD3_ASSERT(strstr(rendered, "# My Note") != NULL);
+    TD3_ASSERT(strstr(rendered, "{{") == NULL);
+    td3_free(rendered);
+    remove(tpath);
+
+    /* Fallback when template doesn't exist */
+    char *fb = td3_render_doc_template("/tmp/td3_nonexistent_template.md", "Notes", "Fallback", &rlen);
+    TD3_ASSERT(fb != NULL && strcmp(fb, "# Fallback\n\n") == 0);
+    td3_free(fb);
+}
+
 int main(void) {
     test_utf8_edit_and_nav();
     test_atomic_save();
+    test_template_rendering();
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);
     if (g_td3_test_failures != 0) return 1;

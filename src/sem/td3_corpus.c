@@ -409,6 +409,116 @@ td3_corpus *td3_corpus_scan(const char *root_dir, size_t max_docs, size_t max_ch
     return corpus;
 }
 
+static char *arena_dup_slice(td3_arena *arena, const char *s, size_t len);
+
+static void corpus_rebuild_maps(td3_corpus *corpus) {
+    td3_free(corpus->uuid_map);
+    td3_free(corpus->title_map);
+    corpus->uuid_map = NULL;
+    corpus->title_map = NULL;
+    corpus->uuid_map_cap = 0;
+    corpus->title_map_cap = 0;
+
+    idx_map_init(&corpus->uuid_map, &corpus->uuid_map_cap, corpus->doc_count + 16u);
+    idx_map_init(&corpus->title_map, &corpus->title_map_cap, corpus->doc_count * 2u + 32u);
+    for (size_t i = 0; i < corpus->doc_count; ++i) {
+        const td3_doc_entry *e = &corpus->docs[i];
+        if (e->uuid && e->uuid[0]) {
+            idx_map_put(corpus->uuid_map, corpus->uuid_map_cap, e->uuid, (int64_t)i, false);
+        }
+        if (e->title && e->title[0]) {
+            idx_map_put(corpus->title_map, corpus->title_map_cap, e->title, (int64_t)i, true);
+        }
+        char *stem = extract_stem(&corpus->arena, e->rel_path);
+        if (stem && stem[0]) {
+            idx_map_put(corpus->title_map, corpus->title_map_cap, stem, (int64_t)i, true);
+        }
+    }
+}
+
+int64_t td3_corpus_add_doc(
+    td3_corpus *corpus,
+    const char *abs_path,
+    const char *rel_path,
+    const char *content,
+    size_t content_len,
+    td3_vec3 initial_pos,
+    uint32_t initial_cluster
+) {
+    if (!corpus || !abs_path || !abs_path[0] || !rel_path || !rel_path[0]) {
+        return -1;
+    }
+    if (!content) content = "";
+
+    td3_arena scratch;
+    td3_arena_init(&scratch, 32u * 1024u);
+    td3_doc *parsed = td3_parse_document(content, content_len, &scratch);
+
+    if (corpus->doc_count == corpus->doc_cap) {
+        size_t ncap = corpus->doc_cap ? corpus->doc_cap * 2u : 64u;
+        corpus->docs = (td3_doc_entry *)td3_realloc(corpus->docs, ncap * sizeof(*corpus->docs));
+        corpus->doc_cap = ncap;
+    }
+    size_t doc_idx = corpus->doc_count++;
+    td3_doc_entry *e = &corpus->docs[doc_idx];
+    memset(e, 0, sizeof(*e));
+    e->path = arena_dup_slice(&corpus->arena, abs_path, strlen(abs_path));
+    e->rel_path = arena_dup_slice(&corpus->arena, rel_path, strlen(rel_path));
+    e->rel_path_hash = td3_fnv1a_64(e->rel_path, strlen(e->rel_path));
+    e->content_hash = td3_fnv1a_64(content, content_len);
+    e->first_chunk = corpus->node_count;
+    e->chunk_count = 1u;
+
+    if (parsed) {
+        if (parsed->frontmatter.uuid && parsed->frontmatter.uuid[0]) {
+            e->uuid = arena_dup_slice(&corpus->arena, parsed->frontmatter.uuid, strlen(parsed->frontmatter.uuid));
+        }
+        if (parsed->frontmatter.creation_date && parsed->frontmatter.creation_date[0]) {
+            e->creation_date = arena_dup_slice(&corpus->arena, parsed->frontmatter.creation_date,
+                                               strlen(parsed->frontmatter.creation_date));
+        }
+        if (parsed->frontmatter.context && parsed->frontmatter.context[0]) {
+            e->context = arena_dup_slice(&corpus->arena, parsed->frontmatter.context,
+                                         strlen(parsed->frontmatter.context));
+        }
+        if (parsed->frontmatter.title && parsed->frontmatter.title[0]) {
+            e->title = arena_dup_slice(&corpus->arena, parsed->frontmatter.title,
+                                       strlen(parsed->frontmatter.title));
+        }
+    }
+    if (!e->title || !e->title[0]) {
+        e->title = extract_stem(&corpus->arena, e->rel_path);
+    }
+
+    if (corpus->node_count == corpus->node_cap) {
+        size_t ncap = corpus->node_cap ? corpus->node_cap * 2u : 128u;
+        corpus->nodes = (td3_chunk_node *)td3_realloc(corpus->nodes, ncap * sizeof(*corpus->nodes));
+        corpus->node_cap = ncap;
+    }
+    size_t node_idx = corpus->node_count++;
+    td3_chunk_node *cn = &corpus->nodes[node_idx];
+    memset(cn, 0, sizeof(*cn));
+    cn->doc_idx = doc_idx;
+    cn->chunk_idx = 0u;
+    cn->byte_start = 0u;
+    cn->byte_end = (uint32_t)content_len;
+    cn->chunk_hash = e->content_hash;
+    cn->heading = e->title;
+    cn->pos3d = initial_pos;
+    cn->cluster_id = initial_cluster;
+
+    if (corpus->embeddings && corpus->embed_dim > 0) {
+        size_t old_floats = node_idx * (size_t)corpus->embed_dim;
+        size_t new_floats = corpus->node_count * (size_t)corpus->embed_dim;
+        corpus->embeddings = (float *)td3_realloc(corpus->embeddings, new_floats * sizeof(float));
+        memset(corpus->embeddings + old_floats, 0, (size_t)corpus->embed_dim * sizeof(float));
+    }
+
+    corpus_rebuild_maps(corpus);
+    td3_arena_destroy(&scratch);
+    return (int64_t)doc_idx;
+}
+
 void td3_corpus_destroy(td3_corpus *corpus) {
     if (!corpus) return;
     td3_free(corpus->uuid_map);
@@ -1339,6 +1449,36 @@ void td3_file_tree_destroy(td3_file_tree *tree) {
     td3_free(tree->nodes);
     td3_arena_destroy(&tree->arena);
     td3_free(tree);
+}
+
+int32_t td3_file_tree_add_dir(td3_file_tree *tree, const char *rel_dir) {
+    if (!tree || !rel_dir || !rel_dir[0]) return -1;
+    size_t rlen = strlen(rel_dir);
+    size_t pos = 0;
+    int32_t parent = -1;
+    uint32_t depth = 0;
+
+    while (pos < rlen) {
+        while (pos < rlen && rel_dir[pos] == '/') pos++;
+        if (pos >= rlen) break;
+        size_t seg_end = pos;
+        while (seg_end < rlen && rel_dir[seg_end] != '/') seg_end++;
+        size_t slen = seg_end - pos;
+        if (slen > 0) {
+            if (parent >= 0) {
+                tree->nodes[parent].expanded = true;
+            }
+            int32_t dir_idx = tree_find_child_dir(tree, parent, rel_dir + pos, slen);
+            if (dir_idx < 0) {
+                dir_idx = tree_add_node(tree, rel_dir + pos, slen, rel_dir, seg_end,
+                                        true, -1, parent, depth);
+            }
+            parent = dir_idx;
+            depth++;
+        }
+        pos = seg_end;
+    }
+    return parent;
 }
 
 int32_t td3_file_tree_reveal_doc(td3_file_tree *tree, int64_t doc_idx) {

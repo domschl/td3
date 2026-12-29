@@ -458,6 +458,14 @@ static void test_file_tree(void) {
     TD3_ASSERT(!tree->nodes[vis[1]].is_dir && strcmp(tree->nodes[vis[1]].name, "Child B") == 0);
     TD3_ASSERT(!tree->nodes[zeta_idx].expanded);
 
+    /* Adding an empty nested folder expands parents and appears sorted first */
+    int32_t empty_di = td3_file_tree_add_dir(tree, "alpha/empty_sub");
+    TD3_ASSERT(empty_di >= 0);
+    vc = td3_file_tree_visible(tree, vis, 16u);
+    TD3_ASSERT(vc >= 2u);
+    TD3_ASSERT(tree->nodes[vis[0]].is_dir && strcmp(tree->nodes[vis[0]].name, "alpha") == 0);
+    TD3_ASSERT(tree->nodes[vis[1]].is_dir && strcmp(tree->nodes[vis[1]].name, "empty_sub") == 0);
+
     td3_file_tree_destroy(tree);
     td3_corpus_destroy(c);
     remove(p1);
@@ -510,6 +518,40 @@ static void test_umap_incremental(void) {
     td3_free(emb);
 }
 
+static void test_add_doc(void) {
+    char tmpl[] = "/tmp/td3_test_add_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TD3_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    char p1[512];
+    snprintf(p1, sizeof(p1), "%s/first.md", dir);
+    write_text_file(p1, "---\ntitle: First\n---\n# First\n");
+
+    td3_corpus *c = td3_corpus_scan(dir, 0, 512u);
+    TD3_ASSERT(c != NULL && c->doc_count == 1u);
+    TD3_ASSERT(td3_corpus_alloc_embeddings(c, 8u));
+
+    const char *src =
+        "---\ncontext: sub\ncreation_date: '2026-01-01T00:00:00+00:00'\nuuid: 1234-5678\n---\n\n# Brand New\n";
+    char p2[512];
+    snprintf(p2, sizeof(p2), "%s/sub/brand_new.md", dir);
+    int64_t di = td3_corpus_add_doc(c, p2, "sub/brand_new.md", src, strlen(src),
+                                    (td3_vec3){1.0f, 2.0f, 3.0f}, 3u);
+    TD3_ASSERT_EQ(di, 1);
+    TD3_ASSERT_EQ(c->doc_count, 2u);
+    TD3_ASSERT_EQ(c->node_count, 2u);
+    TD3_ASSERT_EQ(td3_corpus_resolve_wikilink(c, "1234-5678"), 1);
+    TD3_ASSERT_EQ(td3_corpus_resolve_wikilink(c, "brand_new"), 1);
+
+    td3_file_tree *tree = td3_file_tree_build(c);
+    TD3_ASSERT(tree != NULL && td3_file_tree_reveal_doc(tree, 1) >= 0);
+    td3_file_tree_destroy(tree);
+    td3_corpus_destroy(c);
+    remove(p1);
+    rmdir(dir);
+}
+
 int main(void) {
     test_corpus_cache_and_knn();
     test_oversized_block_and_masked_cache();
@@ -520,6 +562,7 @@ int main(void) {
     test_file_tree();
     test_umap_clusters();
     test_umap_incremental();
+    test_add_doc();
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);
     if (g_td3_test_failures != 0) return 1;

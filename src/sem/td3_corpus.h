@@ -70,6 +70,15 @@ td3_corpus *td3_corpus_scan(const char *root_dir, size_t max_docs, size_t max_ch
 void td3_corpus_destroy(td3_corpus *corpus);
 
 bool td3_corpus_alloc_embeddings(td3_corpus *corpus, uint32_t embed_dim);
+int64_t td3_corpus_add_doc(
+    td3_corpus *corpus,
+    const char *abs_path,
+    const char *rel_path,
+    const char *content,
+    size_t content_len,
+    td3_vec3 initial_pos,
+    uint32_t initial_cluster
+);
 int64_t td3_corpus_resolve_wikilink(const td3_corpus *corpus, const char *target);
 
 /* Rewrite plain-text spans matching corpus document titles (longest-to-shortest) into TD3_INL_WIKILINK */
@@ -142,6 +151,7 @@ typedef struct td3_file_tree {
 
 td3_file_tree *td3_file_tree_build(const td3_corpus *corpus);
 void td3_file_tree_destroy(td3_file_tree *tree);
+int32_t td3_file_tree_add_dir(td3_file_tree *tree, const char *rel_dir);
 int32_t td3_file_tree_reveal_doc(td3_file_tree *tree, int64_t doc_idx);
 size_t td3_file_tree_visible(const td3_file_tree *tree, int32_t *out_indices, size_t max_out);
 size_t td3_file_tree_visible_filtered(

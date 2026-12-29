@@ -472,6 +472,10 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
             case XKB_KEY_c: case XKB_KEY_C: wl->input.key_ctrl_c = true; break;
             case XKB_KEY_x: case XKB_KEY_X: wl->input.key_ctrl_x = true; break;
             case XKB_KEY_v: case XKB_KEY_V: wl->input.key_ctrl_v = true; break;
+            case XKB_KEY_n: case XKB_KEY_N:
+                if (wl->input.key_shift) wl->input.key_ctrl_shift_n = true;
+                else wl->input.key_ctrl_n = true;
+                break;
             default: break;
         }
     } else if (pressed && !wl->input.key_alt && sym == XKB_KEY_i) {
@@ -894,6 +898,7 @@ void td3_wl_consume_input(td3_wayland *wl, td3_wl_input *out_input) {
     wl->input.key_i = false;
     wl->input.key_ctrl_s = wl->input.key_ctrl_z = wl->input.key_ctrl_y = false;
     wl->input.key_ctrl_a = wl->input.key_ctrl_c = wl->input.key_ctrl_x = wl->input.key_ctrl_v = false;
+    wl->input.key_ctrl_n = wl->input.key_ctrl_shift_n = false;
     wl->input.key_escape = false;
     wl->input.key_space = false;
     wl->input.key_l = false;

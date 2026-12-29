@@ -16,7 +16,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #ifndef TD3_SHADER_DIR
 #define TD3_SHADER_DIR "shaders"
@@ -748,6 +750,7 @@ typedef struct card_candidate {
 typedef struct app_opts {
     const char *dir_path;
     const char *file_path;
+    const char *template_path;
     size_t max_docs;
     bool mock_embed;
     bool relayout;
@@ -765,6 +768,8 @@ static bool parse_args(int argc, char **argv, app_opts *opts) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             opts->dir_path = argv[++i];
+        } else if (strcmp(argv[i], "--template") == 0 && i + 1 < argc) {
+            opts->template_path = argv[++i];
         } else if (strcmp(argv[i], "--max-docs") == 0 && i + 1 < argc) {
             opts->max_docs = (size_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--mock-embed") == 0) {
@@ -778,13 +783,90 @@ static bool parse_args(int argc, char **argv, app_opts *opts) {
         } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             opts->model = argv[++i];
         } else if (argv[i][0] == '-') {
-            fprintf(stderr, "Usage: %s [--dir <path>] [--max-docs N] [--mock-embed] [--relayout] [--host H] [--port P] [--model M] [file.md]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--dir <path>] [--template <path>] [--max-docs N] [--mock-embed] [--relayout] [--host H] [--port P] [--model M] [file.md]\n", argv[0]);
             return false;
         } else {
             opts->file_path = argv[i];
         }
     }
     return true;
+}
+
+static void mkdir_p(const char *path) {
+    if (!path || !path[0]) return;
+    char tmp[1024];
+    size_t len = strlen(path);
+    if (len >= sizeof(tmp)) return;
+    memcpy(tmp, path, len + 1u);
+    for (char *p = tmp + 1; *p; ++p) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    (void)mkdir(tmp, 0755);
+}
+
+static bool has_parent_traversal(const char *rel) {
+    if (!rel || !rel[0]) return true;
+    if (rel[0] == '/') return true;
+    const char *p = rel;
+    while (*p) {
+        const char *sl = strchr(p, '/');
+        size_t seg = sl ? (size_t)(sl - p) : strlen(p);
+        if (seg == 2u && p[0] == '.' && p[1] == '.') return true;
+        if (!sl) break;
+        p = sl + 1u;
+    }
+    return false;
+}
+
+static bool ends_with_md(const char *s) {
+    size_t n = strlen(s);
+    return n >= 3u && strcmp(s + n - 3u, ".md") == 0;
+}
+
+static void resolve_target_folder(
+    const td3_corpus *corpus,
+    const td3_file_tree *file_tree,
+    int32_t tree_cursor_node,
+    int64_t selected_node,
+    const char *last_created_dir,
+    char *out_dir,
+    size_t out_cap
+) {
+    out_dir[0] = '\0';
+    if (file_tree && tree_cursor_node >= 0 && (size_t)tree_cursor_node < file_tree->node_count) {
+        const td3_tree_node *tn = &file_tree->nodes[tree_cursor_node];
+        if (tn->is_dir && tn->rel_path) {
+            snprintf(out_dir, out_cap, "%s", tn->rel_path);
+            return;
+        }
+        if (!tn->is_dir && tn->parent >= 0 && (size_t)tn->parent < file_tree->node_count) {
+            const td3_tree_node *pn = &file_tree->nodes[tn->parent];
+            if (pn->rel_path) {
+                snprintf(out_dir, out_cap, "%s", pn->rel_path);
+                return;
+            }
+        }
+    }
+    if (last_created_dir && last_created_dir[0]) {
+        snprintf(out_dir, out_cap, "%s", last_created_dir);
+        return;
+    }
+    if (corpus && selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
+        const char *rp = corpus->docs[corpus->nodes[selected_node].doc_idx].rel_path;
+        if (rp) {
+            const char *sl = strrchr(rp, '/');
+            if (sl) {
+                size_t len = (size_t)(sl - rp);
+                if (len >= out_cap) len = out_cap - 1u;
+                memcpy(out_dir, rp, len);
+                out_dir[len] = '\0';
+            }
+        }
+    }
 }
 
 int main(int argc, char **argv) {
@@ -1059,7 +1141,7 @@ int main(int argc, char **argv) {
 
     size_t base_grid_lines = build_grid_lines(line_verts, max_lines);
 
-    int64_t selected_node = corpus ? 0 : -1;
+    int64_t selected_node = -1;
     int64_t last_selected_doc = -1;
     float left_scroll_y = 0.0f;
     bool show_region_labels = true;
@@ -1095,6 +1177,23 @@ int main(int argc, char **argv) {
     bool edit_scroll_to_cursor = false;
     int32_t ime_cx_log = 16;
     int32_t ime_cy_log = 10;
+
+    char default_template[512] = {0};
+    const char *home_dir = getenv("HOME");
+    if (home_dir && home_dir[0]) {
+        snprintf(default_template, sizeof(default_template), "%s/.config/td3/template.md", home_dir);
+    }
+    const char *resolved_template = (opts.template_path && opts.template_path[0])
+        ? opts.template_path : default_template;
+
+    enum { PROMPT_NONE = 0, PROMPT_NEW_NOTE = 1, PROMPT_NEW_FOLDER = 2 };
+    int prompt_mode = PROMPT_NONE;
+    char prompt_buf[256] = {0};
+    size_t prompt_len = 0;
+    char prompt_dir[512] = {0};
+    char last_created_dir[512] = {0};
+    char hud_notice[128] = {0};
+    double hud_notice_until = 0.0;
 
     uint64_t frame_num = 0;
     double last_t = now_sec();
@@ -1171,7 +1270,191 @@ int main(int argc, char **argv) {
         td3_wl_consume_input(wl, &in);
         bool over_left = (split_x > 0 && in.pointer_fb_x < (float)split_x);
 
-        if (edit_mode) {
+        if (prompt_mode != PROMPT_NONE) {
+            if (in.key_escape) {
+                prompt_mode = PROMPT_NONE;
+            } else if (in.key_backspace) {
+                while (prompt_len > 0 && ((unsigned char)prompt_buf[prompt_len - 1u] & 0xC0u) == 0x80u) {
+                    prompt_len--;
+                }
+                if (prompt_len > 0) prompt_len--;
+                prompt_buf[prompt_len] = '\0';
+            } else if (in.text_len > 0) {
+                size_t avail = sizeof(prompt_buf) - 1u - prompt_len;
+                size_t copy = in.text_len < avail ? in.text_len : avail;
+                memcpy(prompt_buf + prompt_len, in.text_buf, copy);
+                prompt_len += copy;
+                prompt_buf[prompt_len] = '\0';
+            } else if (in.key_enter) {
+                while (prompt_len > 0 && isspace((unsigned char)prompt_buf[prompt_len - 1u])) {
+                    prompt_buf[--prompt_len] = '\0';
+                }
+                char *name = prompt_buf;
+                while (*name && isspace((unsigned char)*name)) name++;
+                if (!name[0] || has_parent_traversal(name)) {
+                    snprintf(hud_notice, sizeof(hud_notice), "Invalid name");
+                    hud_notice_until = now + 2.5;
+                    prompt_mode = PROMPT_NONE;
+                } else if (prompt_mode == PROMPT_NEW_FOLDER && corpus) {
+                    char rel_dir[768];
+                    if (prompt_dir[0]) snprintf(rel_dir, sizeof(rel_dir), "%s/%s", prompt_dir, name);
+                    else snprintf(rel_dir, sizeof(rel_dir), "%s", name);
+                    char abs_dir[1280];
+                    snprintf(abs_dir, sizeof(abs_dir), "%s/%s", corpus->root_dir, rel_dir);
+                    mkdir_p(abs_dir);
+                    if (file_tree) {
+                        int32_t dir_ni = td3_file_tree_add_dir(file_tree, rel_dir);
+                        if (file_tree->node_count > 0) {
+                            tree_rows = (int32_t *)td3_realloc(tree_rows, file_tree->node_count * sizeof(int32_t));
+                        }
+                        if (dir_ni >= 0) {
+                            tree_cursor_node = dir_ni;
+                            active_folder_node = dir_ni;
+                            tree_open = true;
+                            if (tree_rows) {
+                                tree_row_count = tree_collect_rows(file_tree, search_len > 0 ? search_doc_mask : NULL,
+                                                                   tree_rows, file_tree->node_count);
+                                tree_scroll_to_node(tree_rows, tree_row_count, dir_ni,
+                                                    tree_row_h, tree_view_h, &tree_scroll_y);
+                            }
+                        }
+                    }
+                    snprintf(last_created_dir, sizeof(last_created_dir), "%.511s", rel_dir);
+                    snprintf(hud_notice, sizeof(hud_notice), "Folder created: %.100s", rel_dir);
+                    hud_notice_until = now + 2.5;
+                    prompt_mode = PROMPT_NONE;
+                } else if (prompt_mode == PROMPT_NEW_NOTE && corpus) {
+                    char fname[300];
+                    if (ends_with_md(name)) snprintf(fname, sizeof(fname), "%s", name);
+                    else snprintf(fname, sizeof(fname), "%s.md", name);
+                    char rel_path[840];
+                    if (prompt_dir[0]) snprintf(rel_path, sizeof(rel_path), "%s/%s", prompt_dir, fname);
+                    else snprintf(rel_path, sizeof(rel_path), "%s", fname);
+
+                    char abs_path[1400];
+                    snprintf(abs_path, sizeof(abs_path), "%s/%s", corpus->root_dir, rel_path);
+                    if (access(abs_path, F_OK) == 0) {
+                        snprintf(hud_notice, sizeof(hud_notice), "File already exists!");
+                        hud_notice_until = now + 2.5;
+                    } else {
+                        char parent_dir[1400];
+                        path_dirname(abs_path, parent_dir, sizeof(parent_dir));
+                        mkdir_p(parent_dir);
+
+                        char rel_dir[840] = {0};
+                        const char *sl = strrchr(rel_path, '/');
+                        if (sl) {
+                            size_t rdl = (size_t)(sl - rel_path);
+                            if (rdl >= sizeof(rel_dir)) rdl = sizeof(rel_dir) - 1u;
+                            memcpy(rel_dir, rel_path, rdl);
+                            rel_dir[rdl] = '\0';
+                        }
+                        const char *base = sl ? (sl + 1u) : rel_path;
+                        char title[256];
+                        snprintf(title, sizeof(title), "%.255s", base);
+                        size_t tl = strlen(title);
+                        if (tl >= 3u && strcmp(title + tl - 3u, ".md") == 0) {
+                            title[tl - 3u] = '\0';
+                        }
+
+                        size_t content_len = 0;
+                        char *content = td3_render_doc_template(resolved_template, rel_dir, title, &content_len);
+
+                        char tmp_path[1440];
+                        snprintf(tmp_path, sizeof(tmp_path), "%s.td3tmp.%ld", abs_path, (long)getpid());
+                        bool wrote = false;
+                        FILE *nf = fopen(tmp_path, "wb");
+                        if (nf) {
+                            wrote = (content_len == 0 || fwrite(content, 1u, content_len, nf) == content_len) &&
+                                    (fflush(nf) == 0) &&
+                                    (fclose(nf) == 0) &&
+                                    (rename(tmp_path, abs_path) == 0);
+                            if (!wrote) remove(tmp_path);
+                        }
+
+                        if (wrote) {
+                            if (editor.loaded && editor.dirty) {
+                                editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
+                            }
+                            td3_vec3 init_pos = (selected_node >= 0 && (size_t)selected_node < corpus->node_count)
+                                ? td3_vec3_add(corpus->nodes[selected_node].pos3d, (td3_vec3){0.35f, 0.1f, 0.0f})
+                                : fly_cam.pos;
+                            uint32_t init_cls = (selected_node >= 0 && (size_t)selected_node < corpus->node_count)
+                                ? corpus->nodes[selected_node].cluster_id : 0u;
+                            int64_t new_doc = td3_corpus_add_doc(corpus, abs_path, rel_path,
+                                                                 content, content_len, init_pos, init_cls);
+                            if (new_doc >= 0) {
+                                size_t new_node = corpus->docs[new_doc].first_chunk;
+                                search_mask = (bool *)td3_realloc(search_mask, corpus->node_count * sizeof(bool));
+                                search_doc_mask = (bool *)td3_realloc(search_doc_mask, corpus->doc_count * sizeof(bool));
+                                memset(search_mask, 0, corpus->node_count * sizeof(bool));
+                                memset(search_doc_mask, 0, corpus->doc_count * sizeof(bool));
+
+                                if (embedder && corpus->embeddings && corpus->embed_dim > 0) {
+                                    uint32_t qdim = corpus->embed_dim;
+                                    const char *qt[1] = {content};
+                                    size_t ql[1] = {content_len};
+                                    if (td3_embed_batch(embedder, qt, ql, 1u,
+                                                        corpus->embeddings + new_node * (size_t)qdim, &qdim)) {
+                                        bool *amask = (bool *)td3_calloc(corpus->node_count, sizeof(bool));
+                                        td3_vec3 *pos = (td3_vec3 *)td3_alloc(corpus->node_count * sizeof(td3_vec3));
+                                        uint32_t *cls = (uint32_t *)td3_alloc(corpus->node_count * sizeof(uint32_t));
+                                        for (size_t i = 0; i < corpus->node_count; ++i) {
+                                            amask[i] = (i != new_node);
+                                            pos[i] = corpus->nodes[i].pos3d;
+                                            cls[i] = corpus->nodes[i].cluster_id;
+                                        }
+                                        td3_umap_place_incremental(corpus->embeddings, corpus->node_count,
+                                                                   corpus->embed_dim, amask, 15u, pos, cls);
+                                        corpus->nodes[new_node].pos3d = pos[new_node];
+                                        corpus->nodes[new_node].cluster_id = cls[new_node];
+                                        td3_free(cls);
+                                        td3_free(pos);
+                                        td3_free(amask);
+                                        (void)td3_cache_save(cache_path, corpus);
+                                    }
+                                }
+
+                                td3_file_tree_destroy(file_tree);
+                                file_tree = td3_file_tree_build(corpus);
+                                td3_free(tree_rows);
+                                tree_rows = (file_tree && file_tree->node_count > 0)
+                                    ? (int32_t *)td3_alloc(file_tree->node_count * sizeof(int32_t)) : NULL;
+                                if (file_tree) {
+                                    int32_t rev = td3_file_tree_reveal_doc(file_tree, new_doc);
+                                    if (rev >= 0) tree_cursor_node = rev;
+                                }
+
+                                selected_node = (int64_t)new_node;
+                                focus_center_node = (int64_t)new_node;
+                                last_selected_doc = -1;
+                                card_scroll_y = 0.0f;
+                                focus_mode = true;
+                                locked_mode = true;
+                                td3_vec3 tp = corpus->nodes[new_node].pos3d;
+                                capture_focus_frame(&fly_cam, tp, &focus_fwd, &focus_right, &focus_up);
+                                auto_look_at = tp;
+                                auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, 2.65f));
+                                autopilot = true;
+
+                                td3_editor_load(&editor, abs_path, new_doc, content, content_len);
+                                td3_editor_set_cursor(&editor, editor.len, false);
+                                edit_mode = true;
+                                edit_scroll_to_cursor = true;
+                                edit_layout = NULL;
+                            }
+                            snprintf(hud_notice, sizeof(hud_notice), "Created: %.110s", rel_path);
+                            hud_notice_until = now + 2.5;
+                        } else {
+                            snprintf(hud_notice, sizeof(hud_notice), "Failed to create file");
+                            hud_notice_until = now + 2.5;
+                        }
+                        td3_free(content);
+                    }
+                    prompt_mode = PROMPT_NONE;
+                }
+            }
+        } else if (edit_mode) {
             if (in.key_escape) {
                 edit_mode = false;
             } else {
@@ -1425,6 +1708,19 @@ int main(int argc, char **argv) {
             }
             if (in.key_ctrl_s && editor.loaded && editor.dirty) {
                 editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
+            }
+            if (in.key_ctrl_n && corpus) {
+                resolve_target_folder(corpus, file_tree, tree_cursor_node, selected_node,
+                                      last_created_dir, prompt_dir, sizeof(prompt_dir));
+                prompt_buf[0] = '\0';
+                prompt_len = 0;
+                prompt_mode = PROMPT_NEW_NOTE;
+            } else if (in.key_ctrl_shift_n && corpus) {
+                resolve_target_folder(corpus, file_tree, tree_cursor_node, selected_node,
+                                      last_created_dir, prompt_dir, sizeof(prompt_dir));
+                prompt_buf[0] = '\0';
+                prompt_len = 0;
+                prompt_mode = PROMPT_NEW_FOLDER;
             }
             if (in.key_slash && corpus) {
                 search_active = true;
@@ -1791,7 +2087,10 @@ int main(int argc, char **argv) {
             if (target_move <= 0.0f && move_blend < 0.005f) move_blend = 0.0f;
         }
 
-        if (search_active) {
+        if (prompt_mode != PROMPT_NONE) {
+            int32_t ti_cx_log = 16 + (int32_t)(18u + prompt_len) * 9;
+            td3_wl_set_text_input(wl, true, ti_cx_log, 10, 2, 22);
+        } else if (search_active) {
             int32_t ti_cx_log = 16 + (int32_t)(8u + search_len) * 9;
             td3_wl_set_text_input(wl, true, ti_cx_log, 10, 2, 22);
         } else if (edit_mode) {
@@ -2029,6 +2328,7 @@ int main(int argc, char **argv) {
                 int64_t sel_doc_idx = (int64_t)scn->doc_idx;
                 if (sel_doc_idx != last_selected_doc) {
                     last_selected_doc = sel_doc_idx;
+                    active_folder_node = -1;
                     left_scroll_y = 0.0f;
                     if (file_tree && tree_rows) {
                         int32_t revealed = td3_file_tree_reveal_doc(file_tree, sel_doc_idx);
@@ -2041,15 +2341,18 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
+            }
 
+            {
                 /* k-NN semantic neighbors (for Focus mode use focus_center_node) */
                 int64_t center_idx = (focus_blend > 0.01f && focus_center_node >= 0 && (size_t)focus_center_node < corpus->node_count)
                     ? focus_center_node : selected_node;
-                int64_t center_doc_idx = (int64_t)corpus->nodes[center_idx].doc_idx;
+                int64_t center_doc_idx = (center_idx >= 0 && (size_t)center_idx < corpus->node_count)
+                    ? (int64_t)corpus->nodes[center_idx].doc_idx : -1;
                 size_t nn_idx[TD3_KNN_SEARCH_POOL];
                 float nn_sim[TD3_KNN_SEARCH_POOL];
                 size_t got = 0;
-                if (corpus->embeddings) {
+                if (corpus->embeddings && center_idx >= 0 && (size_t)center_idx < corpus->node_count) {
                     got = td3_knn_search(
                         corpus->embeddings, corpus->node_count, corpus->embed_dim,
                         corpus->embeddings + (size_t)center_idx * (size_t)corpus->embed_dim,
@@ -2057,10 +2360,11 @@ int main(int argc, char **argv) {
                     );
                 }
 
-                td3_vec3 sp = corpus->nodes[center_idx].pos3d;
+                td3_vec3 sp = (center_idx >= 0 && (size_t)center_idx < corpus->node_count)
+                    ? corpus->nodes[center_idx].pos3d : (td3_vec3){0.0f, 0.0f, 0.0f};
                 td3_vec3 back_off = td3_vec3_scale(fwd, 0.08f);
 
-                if (focus_blend > 0.01f) {
+                if (focus_blend > 0.01f && center_idx >= 0 && center_doc_idx >= 0) {
                     /* Concave Sphere Focus Mode: 1 main document centered + up to 20 neighbors packed tighter on inner hemisphere */
                     static const float slot_az[TD3_MAX_SPHERE_NEIGHBORS] = {
                         /* Inner ring (8) */
@@ -2853,7 +3157,29 @@ int main(int argc, char **argv) {
             }
 
             char status[384];
-            if (search_active) {
+            if (prompt_mode == PROMPT_NEW_NOTE) {
+                const char *dir_lbl = prompt_dir[0] ? prompt_dir : "/";
+                if (in.preedit_len > 0) {
+                    snprintf(status, sizeof(status),
+                             "New Note [%s]: %s[%s]_   (Enter: Create & Edit | Esc: Cancel)",
+                             dir_lbl, prompt_buf, in.preedit_buf);
+                } else {
+                    snprintf(status, sizeof(status),
+                             "New Note [%s]: %s_   (Enter: Create & Edit | Esc: Cancel)",
+                             dir_lbl, prompt_buf);
+                }
+            } else if (prompt_mode == PROMPT_NEW_FOLDER) {
+                const char *dir_lbl = prompt_dir[0] ? prompt_dir : "/";
+                if (in.preedit_len > 0) {
+                    snprintf(status, sizeof(status),
+                             "New Folder [%s]: %s[%s]_   (Enter: Create | Esc: Cancel)",
+                             dir_lbl, prompt_buf, in.preedit_buf);
+                } else {
+                    snprintf(status, sizeof(status),
+                             "New Folder [%s]: %s_   (Enter: Create | Esc: Cancel)",
+                             dir_lbl, prompt_buf);
+                }
+            } else if (search_active) {
                 if (in.preedit_len > 0) {
                     snprintf(status, sizeof(status),
                              "Search: %s[%s]_   (Enter: Semantic Search | Esc: Cancel | %zu hits)",
@@ -2887,13 +3213,15 @@ int main(int argc, char **argv) {
                              "td3  |  %.0f FPS  |  %s [Focus]  |  Alt+WASD/Arrows: Select  Enter: Center/Lock  Click [[link]]: Jump  Space/Esc: Exit",
                              fps_val, sel_title);
                 } else if (tree_open) {
+                    const char *ntc = (now < hud_notice_until && hud_notice[0]) ? hud_notice : "";
                     snprintf(status, sizeof(status),
-                             "td3  |  %.0f FPS  |  %s  |  Arrows: Files  Enter: Open/Toggle  Tab: Hide Files  WASD/RF: Move  Q/E: Turn  Drag: Look",
-                             fps_val, sel_title);
+                             "td3  |  %.0f FPS  |  %s  |  %s%sArrows: Files  Ctrl+N: New  Ctrl+Shift+N: Dir  Tab: Hide",
+                             fps_val, sel_title, ntc, ntc[0] ? "  |  " : "");
                 } else {
+                    const char *ntc = (now < hud_notice_until && hud_notice[0]) ? hud_notice : "";
                     snprintf(status, sizeof(status),
-                             "td3  |  %.0f FPS  |  %s  |  Tab: Files  L: Labels  Space: Focus  WASD/RF: Move  Q/E: Turn  Z/X/C: Roll/Level  Drag: Look",
-                             fps_val, sel_title);
+                             "td3  |  %.0f FPS  |  %s  |  %s%sTab: Files  Ctrl+N: New  Space: Focus  WASD/RF: Move  Drag: Look",
+                             fps_val, sel_title, ntc, ntc[0] ? "  |  " : "");
                 }
             }
             ht_count += emit_hud_text(hud_mono, &frame_arena, status,

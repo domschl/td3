@@ -24,6 +24,7 @@ typedef struct td3_wl_input {
     bool key_home, key_end;
     bool key_i;
     bool key_ctrl_s, key_ctrl_z, key_ctrl_y, key_ctrl_a, key_ctrl_c, key_ctrl_x, key_ctrl_v;
+    bool key_ctrl_n, key_ctrl_shift_n;
     bool key_escape;
     bool key_space;
     bool key_l;

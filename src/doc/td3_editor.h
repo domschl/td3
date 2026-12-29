@@ -82,4 +82,14 @@ bool td3_editor_paste(td3_editor *ed);
 
 bool td3_editor_save_atomic(td3_editor *ed);
 
+/* New-document template helpers */
+void td3_generate_uuid_v4(char out[37]);
+void td3_format_timestamp_iso8601(char out[40]);
+char *td3_render_doc_template(
+    const char *template_path,
+    const char *rel_dir,
+    const char *title,
+    size_t *out_len
+);
+
 #endif /* TD3_EDITOR_H */
