@@ -6,7 +6,7 @@ A minimal-dependency C11 native Linux **Wayland + Vulkan** viewer for GitHub Fla
 
 - **Phase 0 (Done):** Native Wayland + Vulkan shell, FreeType / HarfBuzz / fontconfig glyph atlas, allocator/arena guards, CTest suite.
 - **Phase 1 (Done):** Custom GFM + LaTeX parser (no HTML rendering), unified `VBOX` / `HBOX` / `GRID` box-model layout, 2D/3D single-document viewer.
-- **Phase 2 (Done):** Read-only corpus indexer, `llama-server` embeddings client (with `--mock-embed` offline mode), binary cache in `~/.cache/td3/`, UMAP 3D cloud, split-pane reader, semantic/title search, and 6-DoF fly camera.
+- **Phase 2 (Done):** Read-only corpus indexer, `llama-server` embeddings client (with `--mock-embed` offline mode), binary cache in `~/.cache/td3/`, UMAP 3D cloud, concave Focus Dome + Locked 3D reader, wikilink jumping, local PNG/JPEG images, multi-script serif typography, semantic/title search, and 6-DoF fly camera.
 - **Phase 3 (Planned):** Obsidian-style Live-Preview editor with incremental re-embedding and local layout relaxation.
 
 ## Dependencies
@@ -15,6 +15,7 @@ A minimal-dependency C11 native Linux **Wayland + Vulkan** viewer for GitHub Fla
 - `wayland-client`, `wayland-protocols`, `wayland-scanner`, `xkbcommon`
 - Vulkan (`vulkan`) and `glslc`
 - `freetype2`, `harfbuzz`, `fontconfig`
+- `libpng`, `libjpeg`
 - Optional: local `llama-server` (default `http://localhost:8180`) for real embeddings
 
 ## Build & Test
@@ -43,18 +44,27 @@ Single document (or built-in showcase when no file is given):
 
 ## Controls
 
+Camera control keys use physical keycodes (layout-independent across QWERTY/QWERTZ/AZERTY).
+
 | Input | Action |
 | :--- | :--- |
-| `WASD` + `Space` / `Ctrl` | Move camera (`Shift` to boost) |
-| `Q` / `E` | Roll camera |
-| `H` | Level horizon |
+| `WASD` + `R` / `F` | Move camera (`Shift` to boost) |
+| `Q` / `E` | Turn camera left / right (yaw) |
+| `Z` / `C` | Roll camera left / right |
+| `X` | Level horizon |
 | Mouse drag | Look (`Alt`+drag to orbit selected node) |
 | Middle / right drag | Pan |
-| Scroll | Zoom (or scroll the left reader pane) |
+| Scroll | Zoom (or scroll document in Locked mode) |
+| `PageUp` / `PageDown` (or `W` / `S`) | Scroll locked 3D document |
 | `/` | Search corpus (press `Enter` for semantic search) |
-| `Enter` | Fly to selected node |
-| `Tab` | Toggle split-pane reader (cloud mode) or 2D/3D view |
-| `Esc` | Pull back / exit search / quit |
+| `Space` | Toggle Focus Dome mode (centers main doc with neighbor sphere) |
+| `Alt` + `WASD` / Arrows | Select document on the concave Focus sphere |
+| `Enter` | Center selected doc / lock onto center doc for 3D scrolling |
+| Double-click | Focus and lock onto document for 3D reading |
+| Click `[[wikilink]]` | Jump to linked document |
+| `Backspace` | Return to previous document (wikilink history) |
+| `Tab` | Toggle 2D/3D view (single-file mode) |
+| `Esc` | Unlock / exit Focus / pull back / quit |
 
 ## License
 

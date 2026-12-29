@@ -13,6 +13,8 @@ pkg_check_modules(VULKAN REQUIRED IMPORTED_TARGET vulkan)
 pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
 pkg_check_modules(HARFBUZZ REQUIRED IMPORTED_TARGET harfbuzz)
 pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
+pkg_check_modules(PNG REQUIRED IMPORTED_TARGET libpng)
+pkg_check_modules(JPEG REQUIRED IMPORTED_TARGET libjpeg)
 
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 find_program(GLSLC glslc REQUIRED)
@@ -89,11 +91,12 @@ target_link_libraries(td3_text PUBLIC
 add_library(td3_doc STATIC
     src/doc/td3_math_parse.c
     src/doc/td3_parse.c
+    src/doc/td3_image.c
     src/doc/td3_layout.c
 )
 target_include_directories(td3_doc PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_compile_options(td3_doc PRIVATE ${TD3_WARNINGS})
-target_link_libraries(td3_doc PUBLIC td3_core td3_text)
+target_link_libraries(td3_doc PUBLIC td3_core td3_text PkgConfig::PNG PkgConfig::JPEG)
 
 # Headless semantic engine library (corpus, llama-server client, cache, UMAP)
 find_package(Threads REQUIRED)
@@ -116,6 +119,7 @@ set(SHADER_SOURCES
     grid.frag
     text.vert
     text.frag
+    image.frag
 )
 set(SHADER_SPV_OUTPUTS "")
 foreach(sh ${SHADER_SOURCES})

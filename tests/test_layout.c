@@ -1,9 +1,11 @@
 #include "core/td3_mem.h"
 #include "doc/td3_layout.h"
+#include "doc/td3_image.h"
 #include "doc/td3_parse.h"
 #include "test_common.h"
 #include "text/td3_font.h"
 
+#include <stdio.h>
 #include <string.h>
 
 int main(void) {
@@ -89,6 +91,116 @@ int main(void) {
     uint32_t hit_off = 0;
     bool hit = td3_layout_hit_test(root, 40.0f, 40.0f, &hit_off);
     TD3_ASSERT(hit);
+
+    /* Bold must stay at body size (strictly smaller than heading size) */
+    const char *bold_md = "# Heading\n\nNormal **bold** text.\n";
+    td3_doc *bdoc = td3_parse_document(bold_md, strlen(bold_md), &arena);
+    td3_box *broot = td3_layout_document(bdoc, &fonts, 400.0f, &arena);
+    TD3_ASSERT(broot != NULL);
+    td3_box *hblk = broot->first_child;
+    td3_box *pblk = hblk ? hblk->next : NULL;
+    TD3_ASSERT(hblk && pblk);
+    if (hblk && pblk && hblk->first_child && pblk->first_child) {
+        td3_box *hline = hblk->first_child;
+        td3_box *pline = pblk->first_child;
+        bool saw_bold = false;
+        for (td3_box *c = pline->first_child; c; c = c->next) {
+            if (c->kind == TD3_BOX_GLYPH_RUN && c->font_id == TD3_FONT_BODY_BOLD) {
+                saw_bold = true;
+                TD3_ASSERT(c->height < hline->height);
+            }
+        }
+        TD3_ASSERT(saw_bold);
+    }
+
+    /* Long Tibetan text without ASCII spaces must wrap within max_width + clipping pad */
+    const char *tib_md =
+        "བོད་སྐད་ཀྱི་ཚིག་གྲུབ་བོད་སྐད་ཀྱི་ཚིག་གྲུབ་"
+        "བོད་སྐད་ཀྱི་ཚིག་གྲུབ་བོད་སྐད་ཀྱི་ཚིག་གྲུབ་"
+        "བོད་སྐད་ཀྱི་ཚིག་གྲུབ་བོད་སྐད་ཀྱི་ཚིག་གྲུབ་";
+    td3_doc *tdoc = td3_parse_document(tib_md, strlen(tib_md), &arena);
+    td3_box *troot = td3_layout_document(tdoc, &fonts, 400.0f, &arena);
+    TD3_ASSERT(troot != NULL);
+    size_t trc = 0, ttc = 0;
+    td3_layout_emit_2d(troot, 0.0f, 0.0f, rects, max_r, &trc, text, max_t, &ttc);
+    TD3_ASSERT(ttc > 0);
+    for (size_t i = 0; i < ttc; ++i) {
+        TD3_ASSERT(text[i].pos.x <= 408.0f + 24.0f);
+    }
+
+    /* Underscore italic uses TD3_FONT_BODY_ITALIC */
+    const char *it_md = "Normal _italic_ word.\n";
+    td3_doc *idoc = td3_parse_document(it_md, strlen(it_md), &arena);
+    td3_box *iroot = td3_layout_document(idoc, &fonts, 400.0f, &arena);
+    bool saw_italic_font = false;
+    if (iroot && iroot->first_child && iroot->first_child->first_child) {
+        for (td3_box *c = iroot->first_child->first_child->first_child; c; c = c->next) {
+            if (c->kind == TD3_BOX_GLYPH_RUN && c->font_id == TD3_FONT_BODY_ITALIC) {
+                saw_italic_font = true;
+            }
+        }
+    }
+    TD3_ASSERT(saw_italic_font);
+
+    /* Wikilink hit-testing returns target; external link returns NULL */
+    const char *lnk_md = "[[Target|Label]] and [Ext](https://example.com)\n";
+    td3_doc *ldoc = td3_parse_document(lnk_md, strlen(lnk_md), &arena);
+    td3_box *lroot = td3_layout_document(ldoc, &fonts, 400.0f, &arena);
+    TD3_ASSERT(lroot != NULL);
+    const char *wl_hit = td3_layout_hit_test_link(lroot, 12.0f, 12.0f);
+    TD3_ASSERT(wl_hit != NULL && strcmp(wl_hit, "Target") == 0);
+    const char *ext_hit = td3_layout_hit_test_link(lroot, 140.0f, 12.0f);
+    TD3_ASSERT(ext_hit == NULL);
+
+    /* 3D scroll windowing emits cleanly within [0, view_h] */
+    size_t wrc = 0, wtc = 0;
+    td3_layout_emit_3d_window(root, (td3_vec3){0, 0, 0}, (td3_vec3){1, 0, 0}, (td3_vec3){0, -1, 0},
+                              1.0f, 20.0f, 120.0f, rects, max_r, &wrc, text, max_t, &wtc);
+    TD3_ASSERT(wrc > 0);
+    for (size_t i = 0; i < wtc; ++i) {
+        TD3_ASSERT(text[i].pos.y <= 1.0f);
+        TD3_ASSERT(text[i].pos.y >= -121.0f);
+    }
+
+    /* Image probe, decode, layout, and quad emission using a tiny valid 1x1 PNG */
+    static const unsigned char tiny_png[69] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41,
+        0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+        0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+        0x44, 0xAE, 0x42, 0x60, 0x82
+    };
+    const char *tmp_img = "/tmp/td3_test_img.png";
+    FILE *img_fp = fopen(tmp_img, "wb");
+    TD3_ASSERT(img_fp != NULL);
+    if (img_fp) {
+        fwrite(tiny_png, 1, sizeof(tiny_png), img_fp);
+        fclose(img_fp);
+        uint32_t iw = 0, ih = 0;
+        TD3_ASSERT(td3_image_probe_size(tmp_img, &iw, &ih));
+        TD3_ASSERT_EQ(iw, 1u);
+        TD3_ASSERT_EQ(ih, 1u);
+        td3_image_data decoded = {0};
+        TD3_ASSERT(td3_image_load_file(tmp_img, 1024u, &decoded));
+        TD3_ASSERT(decoded.rgba != NULL);
+        td3_image_free(&decoded);
+
+        const char *img_md = "![Box](/tmp/td3_test_img.png)\n";
+        td3_doc *img_doc = td3_parse_document(img_md, strlen(img_md), &arena);
+        td3_box *img_root = td3_layout_document_ex(img_doc, &fonts, 400.0f, NULL, NULL, &arena);
+        td3_image_quad iquads[4];
+        size_t irc = 0, itc = 0, iqc = 0;
+        td3_layout_emit_3d_window_ex(img_root, (td3_vec3){0, 0, 0}, (td3_vec3){1, 0, 0}, (td3_vec3){0, -1, 0},
+                                     1.0f, 0.0f, 400.0f, rects, max_r, &irc, text, max_t, &itc,
+                                     iquads, 4u, &iqc);
+        TD3_ASSERT_EQ(iqc, 1u);
+        TD3_ASSERT(iquads[0].uv0.y >= 0.0f && iquads[0].uv1.y <= 1.0f);
+        remove(tmp_img);
+    }
 
     float root_h = root->height;
 

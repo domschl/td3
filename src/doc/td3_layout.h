@@ -15,6 +15,7 @@ typedef enum td3_box_kind {
     TD3_BOX_HBOX,
     TD3_BOX_GRID,
     TD3_BOX_GLYPH_RUN,
+    TD3_BOX_IMAGE,
     TD3_BOX_RULE,
     TD3_BOX_GLUE
 } td3_box_kind;
@@ -38,6 +39,7 @@ struct td3_box {
     uint32_t byte_start;
     uint32_t byte_end;
     bool has_source;
+    const char *link_target; /* Wikilink target (NULL for plain/external links) */
 
     /* Visual styling */
     td3_vec4 color;
@@ -53,6 +55,9 @@ struct td3_box {
     td3_font_id font_id;
     td3_shaped_glyph *glyphs;
     size_t glyph_count;
+
+    /* IMAGE */
+    const char *image_path;
 
     /* GRID metadata */
     size_t grid_rows;
@@ -70,6 +75,12 @@ typedef struct td3_glyph_vert {
     td3_vec4 color;
 } td3_glyph_vert;
 
+typedef struct td3_image_quad {
+    const char *path;
+    td3_vec3 p0, p1, p2, p3;
+    td3_vec2 uv0, uv1;
+} td3_image_quad;
+
 td3_box *td3_layout_math(
     const td3_math_node *node,
     const td3_font_set *fonts,
@@ -78,11 +89,35 @@ td3_box *td3_layout_math(
     td3_arena *arena
 );
 
+td3_box *td3_layout_document_ex(
+    const td3_doc *doc,
+    const td3_font_set *fonts,
+    float max_width,
+    const char *base_dir,
+    const char *root_dir,
+    td3_arena *arena
+);
+
 td3_box *td3_layout_document(
     const td3_doc *doc,
     const td3_font_set *fonts,
     float max_width,
     td3_arena *arena
+);
+
+void td3_layout_emit_2d_ex(
+    const td3_box *root,
+    float origin_x,
+    float origin_y,
+    td3_rect_vert *out_rects,
+    size_t max_rects,
+    size_t *io_rect_count,
+    td3_glyph_vert *out_text,
+    size_t max_text,
+    size_t *io_text_count,
+    td3_image_quad *out_images,
+    size_t max_images,
+    size_t *io_image_count
 );
 
 void td3_layout_emit_2d(
@@ -111,6 +146,41 @@ void td3_layout_emit_3d(
     size_t *io_text_count
 );
 
+void td3_layout_emit_3d_window_ex(
+    const td3_box *root,
+    td3_vec3 origin,
+    td3_vec3 right_axis,
+    td3_vec3 down_axis,
+    float scale,
+    float scroll_y,
+    float view_h,
+    td3_rect_vert *out_rects,
+    size_t max_rects,
+    size_t *io_rect_count,
+    td3_glyph_vert *out_text,
+    size_t max_text,
+    size_t *io_text_count,
+    td3_image_quad *out_images,
+    size_t max_images,
+    size_t *io_image_count
+);
+
+void td3_layout_emit_3d_window(
+    const td3_box *root,
+    td3_vec3 origin,
+    td3_vec3 right_axis,
+    td3_vec3 down_axis,
+    float scale,
+    float scroll_y,
+    float view_h,
+    td3_rect_vert *out_rects,
+    size_t max_rects,
+    size_t *io_rect_count,
+    td3_glyph_vert *out_text,
+    size_t max_text,
+    size_t *io_text_count
+);
+
 void td3_layout_emit_3d_clipped(
     const td3_box *root,
     td3_vec3 origin,
@@ -131,6 +201,12 @@ bool td3_layout_hit_test(
     float x,
     float y,
     uint32_t *out_byte_offset
+);
+
+const char *td3_layout_hit_test_link(
+    const td3_box *root,
+    float x,
+    float y
 );
 
 #endif /* TD3_LAYOUT_H */

@@ -6,6 +6,7 @@
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
+#include <linux/input-event-codes.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,10 +182,10 @@ static void kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32
 static void kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *s, struct wl_array *keys) {}
 static void kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *s) {
     td3_wayland *wl = (td3_wayland *)data;
-    wl->input.key_w = wl->input.key_a = wl->input.key_s = false;
-    wl->input.key_d = wl->input.key_q = wl->input.key_e = false;
-    wl->input.key_shift = wl->input.key_alt = wl->input.key_space = wl->input.key_ctrl = false;
-    wl->input.key_h = false;
+    wl->input.key_w = wl->input.key_a = wl->input.key_s = wl->input.key_d = false;
+    wl->input.key_q = wl->input.key_e = wl->input.key_r = wl->input.key_f = false;
+    wl->input.key_z = wl->input.key_x = wl->input.key_c = false;
+    wl->input.key_shift = wl->input.key_alt = false;
     wl->input.key_page_up = wl->input.key_page_down = false;
 }
 
@@ -194,10 +195,58 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         return;
     }
     bool pressed = (state == WL_KEYBOARD_KEY_STATE_PRESSED);
+    switch (key) {
+        case KEY_W:
+        case KEY_UP:
+            if (pressed && wl->input.key_alt) wl->input.nav_up = true;
+            else wl->input.key_w = pressed;
+            break;
+        case KEY_S:
+        case KEY_DOWN:
+            if (pressed && wl->input.key_alt) wl->input.nav_down = true;
+            else wl->input.key_s = pressed;
+            break;
+        case KEY_A:
+        case KEY_LEFT:
+            if (pressed && wl->input.key_alt) wl->input.nav_left = true;
+            else wl->input.key_a = pressed;
+            break;
+        case KEY_D:
+        case KEY_RIGHT:
+            if (pressed && wl->input.key_alt) wl->input.nav_right = true;
+            else wl->input.key_d = pressed;
+            break;
+        case KEY_Q:
+            wl->input.key_q = pressed;
+            break;
+        case KEY_E:
+            wl->input.key_e = pressed;
+            break;
+        case KEY_R:
+            wl->input.key_r = pressed;
+            break;
+        case KEY_F:
+            wl->input.key_f = pressed;
+            break;
+        case KEY_Z:
+            wl->input.key_z = pressed;
+            break;
+        case KEY_X:
+            wl->input.key_x = pressed;
+            break;
+        case KEY_C:
+            wl->input.key_c = pressed;
+            break;
+        default:
+            break;
+    }
     xkb_keysym_t sym = xkb_state_key_get_one_sym(wl->xkb_state, key + 8u);
     switch (sym) {
         case XKB_KEY_Escape:
             if (pressed) wl->input.key_escape = true;
+            break;
+        case XKB_KEY_space:
+            if (pressed) wl->input.key_space = true;
             break;
         case XKB_KEY_Tab:
             if (pressed) wl->input.toggle_mode = true;
@@ -212,34 +261,6 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         case XKB_KEY_slash:
             if (pressed) wl->input.key_slash = true;
             break;
-        case XKB_KEY_w:
-        case XKB_KEY_W:
-        case XKB_KEY_Up:
-            wl->input.key_w = pressed;
-            break;
-        case XKB_KEY_s:
-        case XKB_KEY_S:
-        case XKB_KEY_Down:
-            wl->input.key_s = pressed;
-            break;
-        case XKB_KEY_a:
-        case XKB_KEY_A:
-        case XKB_KEY_Left:
-            wl->input.key_a = pressed;
-            break;
-        case XKB_KEY_d:
-        case XKB_KEY_D:
-        case XKB_KEY_Right:
-            wl->input.key_d = pressed;
-            break;
-        case XKB_KEY_q:
-        case XKB_KEY_Q:
-            wl->input.key_q = pressed;
-            break;
-        case XKB_KEY_e:
-        case XKB_KEY_E:
-            wl->input.key_e = pressed;
-            break;
         case XKB_KEY_Shift_L:
         case XKB_KEY_Shift_R:
             wl->input.key_shift = pressed;
@@ -247,17 +268,6 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         case XKB_KEY_Alt_L:
         case XKB_KEY_Alt_R:
             wl->input.key_alt = pressed;
-            break;
-        case XKB_KEY_space:
-            wl->input.key_space = pressed;
-            break;
-        case XKB_KEY_Control_L:
-        case XKB_KEY_Control_R:
-            wl->input.key_ctrl = pressed;
-            break;
-        case XKB_KEY_h:
-        case XKB_KEY_H:
-            wl->input.key_h = pressed;
             break;
         case XKB_KEY_Page_Up:
             wl->input.key_page_up = pressed;
@@ -623,6 +633,8 @@ void td3_wl_consume_input(td3_wayland *wl, td3_wl_input *out_input) {
     wl->input.key_slash = false;
     wl->input.key_backspace = false;
     wl->input.key_escape = false;
+    wl->input.key_space = false;
+    wl->input.nav_up = wl->input.nav_down = wl->input.nav_left = wl->input.nav_right = false;
     wl->input.click_event = false;
     wl->input.double_click = false;
     wl->input.text_len = 0;

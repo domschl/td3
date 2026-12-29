@@ -13,10 +13,12 @@ typedef struct td3_font_face td3_font_face;
 
 typedef enum td3_font_id {
     TD3_FONT_BODY = 0,
-    TD3_FONT_HEADING = 1,
-    TD3_FONT_MONO = 2,
-    TD3_FONT_SCRIPT = 3,
-    TD3_FONT_COUNT = 4
+    TD3_FONT_BODY_BOLD = 1,
+    TD3_FONT_BODY_ITALIC = 2,
+    TD3_FONT_HEADING = 3,
+    TD3_FONT_MONO = 4,
+    TD3_FONT_SCRIPT = 5,
+    TD3_FONT_COUNT = 6
 } td3_font_id;
 
 typedef struct td3_font_set {

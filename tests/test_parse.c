@@ -69,6 +69,29 @@ static void test_frontmatter_and_blocks(void) {
     TD3_ASSERT(saw_math);
     TD3_ASSERT_EQ(wikilinks, 2);
 
+    /* Underscore italic/bold with word-boundary guard */
+    const char *em_md = "Plain _italic_ and __bold__ plus foo_bar_baz.\n";
+    td3_doc *edoc = td3_parse_document(em_md, strlen(em_md), &arena);
+    TD3_ASSERT(edoc && edoc->first_block && edoc->first_block->kind == TD3_BLK_PARAGRAPH);
+    bool saw_em = false, saw_strong = false, saw_snake = false;
+    for (td3_inline *inl = edoc->first_block->inlines; inl; inl = inl->next) {
+        if (inl->kind == TD3_INL_EM) saw_em = true;
+        if (inl->kind == TD3_INL_STRONG) saw_strong = true;
+        if (inl->kind == TD3_INL_TEXT && strstr(inl->text, "foo_bar_baz")) saw_snake = true;
+    }
+    TD3_ASSERT(saw_em);
+    TD3_ASSERT(saw_strong);
+    TD3_ASSERT(saw_snake);
+
+    /* Image syntax: ![alt](local/path/to/img.png) */
+    const char *img_md = "![Diagram](images/test.png)\n";
+    td3_doc *idoc = td3_parse_document(img_md, strlen(img_md), &arena);
+    TD3_ASSERT(idoc && idoc->first_block && idoc->first_block->inlines);
+    td3_inline *i_inl = idoc->first_block->inlines;
+    TD3_ASSERT(i_inl->kind == TD3_INL_IMAGE);
+    TD3_ASSERT(i_inl->text && strcmp(i_inl->text, "Diagram") == 0);
+    TD3_ASSERT(i_inl->target && strcmp(i_inl->target, "images/test.png") == 0);
+
     b = b->next;
     TD3_ASSERT(b && b->kind == TD3_BLK_LIST);
     TD3_ASSERT(b->first_child && b->first_child->is_task && !b->first_child->task_checked);

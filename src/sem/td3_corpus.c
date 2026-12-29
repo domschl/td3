@@ -437,9 +437,20 @@ bool td3_corpus_alloc_embeddings(td3_corpus *corpus, uint32_t embed_dim) {
 
 int64_t td3_corpus_resolve_wikilink(const td3_corpus *corpus, const char *target) {
     if (!corpus || !target || !target[0]) return -1;
-    int64_t hit = idx_map_get(corpus->uuid_map, corpus->uuid_map_cap, target, false);
+    while (*target == ' ' || *target == '\t') target++;
+    const char *hash = strchr(target, '#');
+    size_t len = hash ? (size_t)(hash - target) : strlen(target);
+    while (len > 0 && (target[len - 1u] == ' ' || target[len - 1u] == '\t')) len--;
+    if (len == 0) return -1;
+
+    char clean[512];
+    if (len >= sizeof(clean)) len = sizeof(clean) - 1u;
+    memcpy(clean, target, len);
+    clean[len] = '\0';
+
+    int64_t hit = idx_map_get(corpus->uuid_map, corpus->uuid_map_cap, clean, false);
     if (hit >= 0) return hit;
-    return idx_map_get(corpus->title_map, corpus->title_map_cap, target, true);
+    return idx_map_get(corpus->title_map, corpus->title_map_cap, clean, true);
 }
 
 char *td3_corpus_read_chunk_text(const td3_corpus *corpus, size_t node_idx, size_t *out_len) {

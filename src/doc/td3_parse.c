@@ -231,6 +231,10 @@ static bool is_table_delim_line(const char *s, size_t len, td3_align **out_align
 
 static size_t split_table_row(const char *s, size_t len, size_t base_off, td3_inline **out_cells, uint32_t *out_starts, uint32_t *out_ends, size_t expected_cols, td3_arena *arena);
 
+static bool is_word_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
 /* Inline parser */
 static td3_inline *new_inline(td3_arena *arena, td3_inline_kind kind, uint32_t bs, uint32_t be, uint32_t cs, uint32_t ce) {
     td3_inline *n = (td3_inline *)td3_arena_alloc(arena, sizeof(*n), _Alignof(td3_inline));
@@ -363,6 +367,51 @@ static td3_inline *parse_inlines(const char *src, size_t len, uint32_t base_off,
             }
         }
 
+        /* Image: ![alt](path) */
+        if (c == '!' && i + 1u < len && src[i + 1u] == '[') {
+            size_t rb = i + 2u;
+            while (rb < len && src[rb] != ']') rb++;
+            if (rb + 1u < len && src[rb + 1u] == '(') {
+                size_t rp = rb + 2u;
+                while (rp < len && src[rp] != ')') rp++;
+                if (rp < len) {
+                    if (i > plain_start) {
+                        td3_inline *t = new_inline(arena, TD3_INL_TEXT, base_off + (uint32_t)plain_start, base_off + (uint32_t)i, base_off + (uint32_t)plain_start, base_off + (uint32_t)i);
+                        t->text = arena_strndup(arena, src + plain_start, i - plain_start);
+                        t->text_len = i - plain_start;
+                        append_inline(&head, &tail, t);
+                    }
+                    const char *ps = src + rb + 2u;
+                    size_t plen = rp - (rb + 2u);
+                    while (plen > 0 && isspace((unsigned char)ps[0])) { ps++; plen--; }
+                    while (plen > 0 && isspace((unsigned char)ps[plen - 1u])) plen--;
+                    if (plen >= 2u && ps[0] == '<') {
+                        const char *gt = (const char *)memchr(ps + 1u, '>', plen - 1u);
+                        if (gt) {
+                            ps++;
+                            plen = (size_t)(gt - ps);
+                        }
+                    } else {
+                        for (size_t k = 0; k < plen; ++k) {
+                            if (isspace((unsigned char)ps[k])) {
+                                plen = k;
+                                break;
+                            }
+                        }
+                    }
+                    td3_inline *img = new_inline(arena, TD3_INL_IMAGE, base_off + (uint32_t)i, base_off + (uint32_t)(rp + 1u), base_off + (uint32_t)(i + 2u), base_off + (uint32_t)rb);
+                    img->text = arena_strndup(arena, src + i + 2u, rb - (i + 2u));
+                    img->text_len = rb - (i + 2u);
+                    img->target = arena_strndup(arena, ps, plen);
+                    img->target_len = plen;
+                    append_inline(&head, &tail, img);
+                    i = rp + 1u;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
         /* Inline link: [label](url) */
         if (c == '[') {
             size_t rb = i + 1u;
@@ -429,10 +478,62 @@ static td3_inline *parse_inlines(const char *src, size_t len, uint32_t base_off,
             }
         }
 
+        /* Strong: __...__ (word-boundary checked) */
+        if (c == '_' && i + 1u < len && src[i + 1u] == '_' &&
+            (i == 0 || !is_word_char(src[i - 1u]))) {
+            size_t end = i + 2u;
+            while (end + 1u < len) {
+                if (src[end] == '_' && src[end + 1u] == '_' &&
+                    (end + 2u == len || !is_word_char(src[end + 2u]))) {
+                    break;
+                }
+                end++;
+            }
+            if (end + 1u < len && end > i + 2u) {
+                if (i > plain_start) {
+                    td3_inline *t = new_inline(arena, TD3_INL_TEXT, base_off + (uint32_t)plain_start, base_off + (uint32_t)i, base_off + (uint32_t)plain_start, base_off + (uint32_t)i);
+                    t->text = arena_strndup(arena, src + plain_start, i - plain_start);
+                    t->text_len = i - plain_start;
+                    append_inline(&head, &tail, t);
+                }
+                td3_inline *st = new_inline(arena, TD3_INL_STRONG, base_off + (uint32_t)i, base_off + (uint32_t)(end + 2u), base_off + (uint32_t)(i + 2u), base_off + (uint32_t)end);
+                st->first_child = parse_inlines(src + i + 2u, end - (i + 2u), base_off + (uint32_t)(i + 2u), arena);
+                append_inline(&head, &tail, st);
+                i = end + 2u;
+                plain_start = i;
+                continue;
+            }
+        }
+
         /* Emphasis: *...* */
         if (c == '*') {
             size_t end = i + 1u;
             while (end < len && src[end] != '*') end++;
+            if (end < len && end > i + 1u) {
+                if (i > plain_start) {
+                    td3_inline *t = new_inline(arena, TD3_INL_TEXT, base_off + (uint32_t)plain_start, base_off + (uint32_t)i, base_off + (uint32_t)plain_start, base_off + (uint32_t)i);
+                    t->text = arena_strndup(arena, src + plain_start, i - plain_start);
+                    t->text_len = i - plain_start;
+                    append_inline(&head, &tail, t);
+                }
+                td3_inline *em = new_inline(arena, TD3_INL_EM, base_off + (uint32_t)i, base_off + (uint32_t)(end + 1u), base_off + (uint32_t)(i + 1u), base_off + (uint32_t)end);
+                em->first_child = parse_inlines(src + i + 1u, end - (i + 1u), base_off + (uint32_t)(i + 1u), arena);
+                append_inline(&head, &tail, em);
+                i = end + 1u;
+                plain_start = i;
+                continue;
+            }
+        }
+
+        /* Emphasis: _..._ (word-boundary checked so foo_bar_baz stays literal) */
+        if (c == '_' && (i == 0 || !is_word_char(src[i - 1u]))) {
+            size_t end = i + 1u;
+            while (end < len) {
+                if (src[end] == '_' && (end + 1u == len || !is_word_char(src[end + 1u]))) {
+                    break;
+                }
+                end++;
+            }
             if (end < len && end > i + 1u) {
                 if (i > plain_start) {
                     td3_inline *t = new_inline(arena, TD3_INL_TEXT, base_off + (uint32_t)plain_start, base_off + (uint32_t)i, base_off + (uint32_t)plain_start, base_off + (uint32_t)i);

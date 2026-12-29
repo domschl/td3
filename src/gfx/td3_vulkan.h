@@ -2,6 +2,7 @@
 #define TD3_VULKAN_H
 
 #include "core/td3_math.h"
+#include "doc/td3_layout.h"
 #include "platform/td3_wayland.h"
 #include "text/td3_font.h"
 
@@ -49,6 +50,12 @@ typedef struct td3_frame_data {
 
     const td3_text_vertex *text2d_verts;
     size_t text2d_vert_count;
+
+    const td3_image_quad *image3d_quads;
+    size_t image3d_quad_count;
+
+    const td3_image_quad *image2d_quads;
+    size_t image2d_quad_count;
 } td3_frame_data;
 
 typedef struct td3_vulkan td3_vulkan;

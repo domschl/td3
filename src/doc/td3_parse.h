@@ -16,7 +16,8 @@ typedef enum td3_inline_kind {
     TD3_INL_CODE,
     TD3_INL_MATH,
     TD3_INL_LINK,
-    TD3_INL_WIKILINK
+    TD3_INL_WIKILINK,
+    TD3_INL_IMAGE
 } td3_inline_kind;
 
 typedef struct td3_inline td3_inline;

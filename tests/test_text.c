@@ -12,14 +12,14 @@ int main(void) {
     }
 
     char path[512];
-    bool found = td3_font_find_path(sys, "sans-serif", path, sizeof(path));
+    bool found = td3_font_find_path(sys, "serif", path, sizeof(path));
     TD3_ASSERT(found);
     if (!found) {
         td3_font_system_destroy(sys);
         return 1;
     }
 
-    td3_font_face *face = td3_font_face_load(sys, path, 24, 512);
+    td3_font_face *face = td3_font_face_load(sys, path, 24, 1024);
     TD3_ASSERT(face != NULL);
     if (!face) {
         td3_font_system_destroy(sys);
@@ -45,6 +45,29 @@ int main(void) {
     for (size_t i = 0; i < count; ++i) {
         TD3_ASSERT(glyphs[i].u0 >= 0.0f && glyphs[i].u1 <= 1.0f);
         TD3_ASSERT(glyphs[i].v0 >= 0.0f && glyphs[i].v1 <= 1.0f);
+    }
+
+    /* Multi-script fallback: Tibetan and Devanagari should resolve real glyphs (no .notdef) */
+    const char *tibetan = "བོད་སྐད་ཀྱི་ཚིག་གྲུབ་";
+    td3_shaped_glyph *tb_glyphs = NULL;
+    size_t tb_count = 0;
+    float tb_adv = 0.0f;
+    TD3_ASSERT(td3_font_shape_utf8(face, tibetan, strlen(tibetan), &arena, &tb_glyphs, &tb_count, &tb_adv));
+    TD3_ASSERT(tb_count > 0);
+    TD3_ASSERT(tb_adv > 0.0f);
+    for (size_t i = 0; i < tb_count; ++i) {
+        TD3_ASSERT(tb_glyphs[i].glyph_id != 0u);
+    }
+
+    const char *deva = "हिन्दी भाषा में परीक्षण";
+    td3_shaped_glyph *dv_glyphs = NULL;
+    size_t dv_count = 0;
+    float dv_adv = 0.0f;
+    TD3_ASSERT(td3_font_shape_utf8(face, deva, strlen(deva), &arena, &dv_glyphs, &dv_count, &dv_adv));
+    TD3_ASSERT(dv_count > 0);
+    TD3_ASSERT(dv_adv > 0.0f);
+    for (size_t i = 0; i < dv_count; ++i) {
+        TD3_ASSERT(dv_glyphs[i].glyph_id != 0u);
     }
 
     TD3_ASSERT(td3_font_face_atlas_dirty(face));
