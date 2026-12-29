@@ -447,6 +447,17 @@ static void test_file_tree(void) {
     TD3_ASSERT(strcmp(tree->nodes[vis[1]].name, "Child A") == 0);
     TD3_ASSERT(strcmp(tree->nodes[vis[2]].name, "Child B") == 0);
 
+    /* Filtered view: only matching doc + ancestor folder, without mutating expanded */
+    bool mask[3] = {false, false, false};
+    mask[cb_doc] = true;
+    int32_t zeta_idx = vis[0];
+    tree->nodes[zeta_idx].expanded = false;
+    vc = td3_file_tree_visible_filtered(tree, mask, vis, 16u);
+    TD3_ASSERT_EQ(vc, 2);
+    TD3_ASSERT(tree->nodes[vis[0]].is_dir && strcmp(tree->nodes[vis[0]].name, "zeta") == 0);
+    TD3_ASSERT(!tree->nodes[vis[1]].is_dir && strcmp(tree->nodes[vis[1]].name, "Child B") == 0);
+    TD3_ASSERT(!tree->nodes[zeta_idx].expanded);
+
     td3_file_tree_destroy(tree);
     td3_corpus_destroy(c);
     remove(p1);

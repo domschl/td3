@@ -30,8 +30,10 @@ typedef struct td3_wl_input {
     bool double_click;
     float click_x, click_y;
     float pointer_fb_x, pointer_fb_y;
-    char text_buf[64];
+    char text_buf[128];
     size_t text_len;
+    char preedit_buf[128];
+    size_t preedit_len;
 } td3_wl_input;
 
 typedef struct td3_wayland td3_wayland;
@@ -50,5 +52,6 @@ void td3_wl_logical_size(const td3_wayland *wl, uint32_t *out_w, uint32_t *out_h
 float td3_wl_scale(const td3_wayland *wl);
 bool td3_wl_consume_resize(td3_wayland *wl);
 void td3_wl_consume_input(td3_wayland *wl, td3_wl_input *out_input);
+void td3_wl_set_text_input(td3_wayland *wl, bool active, int32_t x, int32_t y, int32_t w, int32_t h);
 
 #endif /* TD3_WAYLAND_H */

@@ -144,5 +144,11 @@ td3_file_tree *td3_file_tree_build(const td3_corpus *corpus);
 void td3_file_tree_destroy(td3_file_tree *tree);
 int32_t td3_file_tree_reveal_doc(td3_file_tree *tree, int64_t doc_idx);
 size_t td3_file_tree_visible(const td3_file_tree *tree, int32_t *out_indices, size_t max_out);
+size_t td3_file_tree_visible_filtered(
+    const td3_file_tree *tree,
+    const bool *doc_mask,
+    int32_t *out_indices,
+    size_t max_out
+);
 
 #endif /* TD3_CORPUS_H */

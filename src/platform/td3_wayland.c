@@ -2,6 +2,7 @@
 
 #include "core/td3_mem.h"
 #include "fractional-scale-v1-client-protocol.h"
+#include "text-input-unstable-v3-client-protocol.h"
 #include "viewporter-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -14,6 +15,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon.h>
 
 #define BTN_LEFT_CODE   272u
@@ -31,6 +33,7 @@ struct td3_wayland {
     struct zxdg_decoration_manager_v1 *deco_mgr;
     struct wp_fractional_scale_manager_v1 *frac_scale_mgr;
     struct wp_viewporter *viewporter;
+    struct zwp_text_input_manager_v3 *ti_mgr;
 
     struct wl_surface *surface;
     struct xdg_surface *xdg_surface;
@@ -38,10 +41,22 @@ struct td3_wayland {
     struct zxdg_toplevel_decoration_v1 *toplevel_deco;
     struct wp_fractional_scale_v1 *frac_scale;
     struct wp_viewport *viewport;
+    struct zwp_text_input_v3 *ti;
+
+    bool ti_entered;
+    bool ti_want_active;
+    bool ti_enabled;
+    int32_t ti_cx, ti_cy, ti_cw, ti_ch;
+    char ti_pending_commit[128];
+    bool ti_has_pending_commit;
+    char ti_pending_preedit[128];
+    bool ti_has_pending_preedit;
 
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
+    struct xkb_compose_table *xkb_compose_table;
+    struct xkb_compose_state *xkb_compose_state;
 
     uint32_t width;
     uint32_t height;
@@ -180,6 +195,103 @@ static void kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32
 }
 
 static void kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *s, struct wl_array *keys) {}
+static void append_input_text(td3_wayland *wl, const char *utf8, size_t len) {
+    if (!utf8 || len == 0) return;
+    size_t avail = sizeof(wl->input.text_buf) - 1u - wl->input.text_len;
+    if (len > avail) len = avail;
+    if (len > 0) {
+        memcpy(wl->input.text_buf + wl->input.text_len, utf8, len);
+        wl->input.text_len += len;
+        wl->input.text_buf[wl->input.text_len] = '\0';
+    }
+}
+
+/* zwp_text_input_v3 */
+static void ti_enter(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface) {
+    td3_wayland *wl = (td3_wayland *)data;
+    wl->ti_entered = true;
+    if (wl->ti_want_active) {
+        zwp_text_input_v3_enable(ti);
+        zwp_text_input_v3_set_content_type(ti, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
+                                           ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+        zwp_text_input_v3_set_cursor_rectangle(ti, wl->ti_cx, wl->ti_cy, wl->ti_cw, wl->ti_ch);
+        zwp_text_input_v3_commit(ti);
+        wl->ti_enabled = true;
+    }
+}
+
+static void ti_leave(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface) {
+    td3_wayland *wl = (td3_wayland *)data;
+    wl->ti_entered = false;
+    wl->ti_enabled = false;
+    wl->input.preedit_len = 0;
+    wl->input.preedit_buf[0] = '\0';
+}
+
+static void ti_preedit_string(
+    void *data,
+    struct zwp_text_input_v3 *ti,
+    const char *text,
+    int32_t cursor_begin,
+    int32_t cursor_end
+) {
+    td3_wayland *wl = (td3_wayland *)data;
+    const char *src = text ? text : "";
+    size_t len = strlen(src);
+    if (len >= sizeof(wl->ti_pending_preedit)) len = sizeof(wl->ti_pending_preedit) - 1u;
+    memcpy(wl->ti_pending_preedit, src, len);
+    wl->ti_pending_preedit[len] = '\0';
+    wl->ti_has_pending_preedit = true;
+}
+
+static void ti_commit_string(void *data, struct zwp_text_input_v3 *ti, const char *text) {
+    td3_wayland *wl = (td3_wayland *)data;
+    if (text && text[0]) {
+        size_t len = strlen(text);
+        if (len >= sizeof(wl->ti_pending_commit)) len = sizeof(wl->ti_pending_commit) - 1u;
+        memcpy(wl->ti_pending_commit, text, len);
+        wl->ti_pending_commit[len] = '\0';
+        wl->ti_has_pending_commit = true;
+    }
+}
+
+static void ti_delete_surrounding_text(
+    void *data,
+    struct zwp_text_input_v3 *ti,
+    uint32_t before_length,
+    uint32_t after_length
+) {}
+
+static void ti_done(void *data, struct zwp_text_input_v3 *ti, uint32_t serial) {
+    td3_wayland *wl = (td3_wayland *)data;
+    if (wl->ti_has_pending_preedit) {
+        size_t len = strlen(wl->ti_pending_preedit);
+        if (len >= sizeof(wl->input.preedit_buf)) len = sizeof(wl->input.preedit_buf) - 1u;
+        memcpy(wl->input.preedit_buf, wl->ti_pending_preedit, len);
+        wl->input.preedit_buf[len] = '\0';
+        wl->input.preedit_len = len;
+    } else {
+        wl->input.preedit_len = 0;
+        wl->input.preedit_buf[0] = '\0';
+    }
+    if (wl->ti_has_pending_commit) {
+        append_input_text(wl, wl->ti_pending_commit, strlen(wl->ti_pending_commit));
+    }
+    wl->ti_has_pending_preedit = false;
+    wl->ti_pending_preedit[0] = '\0';
+    wl->ti_has_pending_commit = false;
+    wl->ti_pending_commit[0] = '\0';
+}
+
+static const struct zwp_text_input_v3_listener g_ti_listener = {
+    .enter = ti_enter,
+    .leave = ti_leave,
+    .preedit_string = ti_preedit_string,
+    .commit_string = ti_commit_string,
+    .delete_surrounding_text = ti_delete_surrounding_text,
+    .done = ti_done,
+};
+
 static void kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *s) {
     td3_wayland *wl = (td3_wayland *)data;
     wl->input.key_w = wl->input.key_a = wl->input.key_s = wl->input.key_d = false;
@@ -188,6 +300,9 @@ static void kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct
     wl->input.key_z = wl->input.key_x = wl->input.key_c = false;
     wl->input.key_shift = wl->input.key_alt = false;
     wl->input.key_page_up = wl->input.key_page_down = false;
+    if (wl->xkb_compose_state) {
+        xkb_compose_state_reset(wl->xkb_compose_state);
+    }
 }
 
 static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
@@ -308,14 +423,27 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
             break;
     }
     if (pressed) {
-        char utf8[16];
-        int n = xkb_state_key_get_utf8(wl->xkb_state, key + 8u, utf8, sizeof(utf8));
-        if (n > 0 && (unsigned char)utf8[0] >= 0x20u && (unsigned char)utf8[0] != 0x7fu) {
-            size_t add = (size_t)n;
-            if (wl->input.text_len + add < sizeof(wl->input.text_buf)) {
-                memcpy(wl->input.text_buf + wl->input.text_len, utf8, add);
-                wl->input.text_len += add;
-                wl->input.text_buf[wl->input.text_len] = '\0';
+        bool emit_raw = true;
+        if (wl->xkb_compose_state) {
+            xkb_compose_state_feed(wl->xkb_compose_state, sym);
+            enum xkb_compose_status cstat = xkb_compose_state_get_status(wl->xkb_compose_state);
+            if (cstat == XKB_COMPOSE_COMPOSING || cstat == XKB_COMPOSE_CANCELLED) {
+                emit_raw = false;
+            } else if (cstat == XKB_COMPOSE_COMPOSED) {
+                char utf8[32];
+                int n = xkb_compose_state_get_utf8(wl->xkb_compose_state, utf8, sizeof(utf8));
+                if (n > 0 && (unsigned char)utf8[0] >= 0x20u && (unsigned char)utf8[0] != 0x7fu) {
+                    append_input_text(wl, utf8, (size_t)n);
+                }
+                xkb_compose_state_reset(wl->xkb_compose_state);
+                emit_raw = false;
+            }
+        }
+        if (emit_raw) {
+            char utf8[16];
+            int n = xkb_state_key_get_utf8(wl->xkb_state, key + 8u, utf8, sizeof(utf8));
+            if (n > 0 && (unsigned char)utf8[0] >= 0x20u && (unsigned char)utf8[0] != 0x7fu) {
+                append_input_text(wl, utf8, (size_t)n);
             }
         }
     }
@@ -495,6 +623,8 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
         wl->frac_scale_mgr = (struct wp_fractional_scale_manager_v1 *)wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1u);
     } else if (strcmp(iface, wp_viewporter_interface.name) == 0) {
         wl->viewporter = (struct wp_viewporter *)wl_registry_bind(reg, name, &wp_viewporter_interface, 1u);
+    } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0) {
+        wl->ti_mgr = (struct zwp_text_input_manager_v3 *)wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1u);
     }
 }
 static void reg_global_remove(void *data, struct wl_registry *reg, uint32_t name) {}
@@ -516,6 +646,17 @@ td3_wayland *td3_wl_create(const char *title, uint32_t width, uint32_t height) {
     if (!wl->xkb_ctx) {
         td3_wl_destroy(wl);
         return NULL;
+    }
+
+    const char *locale = getenv("LC_ALL");
+    if (!locale || !locale[0]) locale = getenv("LC_CTYPE");
+    if (!locale || !locale[0]) locale = getenv("LANG");
+    if (!locale || !locale[0]) locale = "C";
+    wl->xkb_compose_table = xkb_compose_table_new_from_locale(
+        wl->xkb_ctx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS);
+    if (wl->xkb_compose_table) {
+        wl->xkb_compose_state = xkb_compose_state_new(
+            wl->xkb_compose_table, XKB_COMPOSE_STATE_NO_FLAGS);
     }
 
     wl->display = wl_display_connect(NULL);
@@ -554,6 +695,10 @@ td3_wayland *td3_wl_create(const char *title, uint32_t width, uint32_t height) {
         wl->viewport = wp_viewporter_get_viewport(wl->viewporter, wl->surface);
         wp_viewport_set_destination(wl->viewport, (int32_t)wl->width, (int32_t)wl->height);
     }
+    if (wl->ti_mgr && wl->seat) {
+        wl->ti = zwp_text_input_manager_v3_get_text_input(wl->ti_mgr, wl->seat);
+        zwp_text_input_v3_add_listener(wl->ti, &g_ti_listener, wl);
+    }
 
     wl_surface_commit(wl->surface);
     wl_display_roundtrip(wl->display);
@@ -567,6 +712,7 @@ void td3_wl_destroy(td3_wayland *wl) {
     }
     if (wl->viewport) wp_viewport_destroy(wl->viewport);
     if (wl->frac_scale) wp_fractional_scale_v1_destroy(wl->frac_scale);
+    if (wl->ti) zwp_text_input_v3_destroy(wl->ti);
     if (wl->toplevel_deco) zxdg_toplevel_decoration_v1_destroy(wl->toplevel_deco);
     if (wl->toplevel) xdg_toplevel_destroy(wl->toplevel);
     if (wl->xdg_surface) xdg_surface_destroy(wl->xdg_surface);
@@ -574,6 +720,7 @@ void td3_wl_destroy(td3_wayland *wl) {
     if (wl->pointer) wl_pointer_destroy(wl->pointer);
     if (wl->keyboard) wl_keyboard_destroy(wl->keyboard);
     if (wl->seat) wl_seat_destroy(wl->seat);
+    if (wl->ti_mgr) zwp_text_input_manager_v3_destroy(wl->ti_mgr);
     if (wl->viewporter) wp_viewporter_destroy(wl->viewporter);
     if (wl->frac_scale_mgr) wp_fractional_scale_manager_v1_destroy(wl->frac_scale_mgr);
     if (wl->deco_mgr) zxdg_decoration_manager_v1_destroy(wl->deco_mgr);
@@ -581,6 +728,8 @@ void td3_wl_destroy(td3_wayland *wl) {
     if (wl->compositor) wl_compositor_destroy(wl->compositor);
     if (wl->registry) wl_registry_destroy(wl->registry);
     if (wl->display) wl_display_disconnect(wl->display);
+    if (wl->xkb_compose_state) xkb_compose_state_unref(wl->xkb_compose_state);
+    if (wl->xkb_compose_table) xkb_compose_table_unref(wl->xkb_compose_table);
     if (wl->xkb_state) xkb_state_unref(wl->xkb_state);
     if (wl->xkb_keymap) xkb_keymap_unref(wl->xkb_keymap);
     if (wl->xkb_ctx) xkb_context_unref(wl->xkb_ctx);
@@ -670,4 +819,48 @@ void td3_wl_consume_input(td3_wayland *wl, td3_wl_input *out_input) {
     wl->input.double_click = false;
     wl->input.text_len = 0;
     wl->input.text_buf[0] = '\0';
+}
+
+void td3_wl_set_text_input(td3_wayland *wl, bool active, int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!wl) return;
+    wl->ti_want_active = active;
+    if (!active) {
+        wl->input.preedit_len = 0;
+        wl->input.preedit_buf[0] = '\0';
+        if (wl->xkb_compose_state) {
+            xkb_compose_state_reset(wl->xkb_compose_state);
+        }
+    }
+    if (!wl->ti || !wl->ti_entered) {
+        wl->ti_cx = x;
+        wl->ti_cy = y;
+        wl->ti_cw = w;
+        wl->ti_ch = h;
+        return;
+    }
+    if (active && !wl->ti_enabled) {
+        wl->ti_cx = x;
+        wl->ti_cy = y;
+        wl->ti_cw = w;
+        wl->ti_ch = h;
+        zwp_text_input_v3_enable(wl->ti);
+        zwp_text_input_v3_set_content_type(wl->ti, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE,
+                                           ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+        zwp_text_input_v3_set_cursor_rectangle(wl->ti, x, y, w, h);
+        zwp_text_input_v3_commit(wl->ti);
+        wl->ti_enabled = true;
+    } else if (active && wl->ti_enabled) {
+        if (x != wl->ti_cx || y != wl->ti_cy || w != wl->ti_cw || h != wl->ti_ch) {
+            wl->ti_cx = x;
+            wl->ti_cy = y;
+            wl->ti_cw = w;
+            wl->ti_ch = h;
+            zwp_text_input_v3_set_cursor_rectangle(wl->ti, x, y, w, h);
+            zwp_text_input_v3_commit(wl->ti);
+        }
+    } else if (!active && wl->ti_enabled) {
+        zwp_text_input_v3_disable(wl->ti);
+        zwp_text_input_v3_commit(wl->ti);
+        wl->ti_enabled = false;
+    }
 }

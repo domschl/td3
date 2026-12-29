@@ -344,6 +344,16 @@ static void tree_scroll_to_node(
     }
 }
 
+static size_t tree_collect_rows(
+    const td3_file_tree *tree,
+    const bool *doc_mask,
+    int32_t *out,
+    size_t max_out
+) {
+    if (doc_mask) return td3_file_tree_visible_filtered(tree, doc_mask, out, max_out);
+    return td3_file_tree_visible(tree, out, max_out);
+}
+
 static size_t build_grid_lines(td3_grid_vertex *out, size_t max_verts) {
     size_t v = 0;
     const int half = 12;
@@ -954,10 +964,11 @@ int main(int argc, char **argv) {
     bool search_active = false;
     char search_buf[128] = {0};
     size_t search_len = 0;
-    size_t hit_indices[15];
-    float hit_sims[15];
+    size_t hit_indices[32];
+    float hit_sims[32];
     size_t hit_count = 0;
     bool *search_mask = corpus ? (bool *)td3_calloc(corpus->node_count, sizeof(bool)) : NULL;
+    bool *search_doc_mask = corpus ? (bool *)td3_calloc(corpus->doc_count, sizeof(bool)) : NULL;
 
     uint64_t frame_num = 0;
     double last_t = now_sec();
@@ -1038,12 +1049,20 @@ int main(int argc, char **argv) {
             if (in.key_escape) {
                 search_active = false;
             } else if (in.key_backspace) {
-                if (search_len > 0) search_buf[--search_len] = '\0';
+                while (search_len > 0 && ((unsigned char)search_buf[search_len - 1u] & 0xC0u) == 0x80u) {
+                    search_len--;
+                }
+                if (search_len > 0) search_len--;
+                search_buf[search_len] = '\0';
                 if (corpus) {
                     memset(search_mask, 0, corpus->node_count * sizeof(bool));
+                    memset(search_doc_mask, 0, corpus->doc_count * sizeof(bool));
                     if (search_len > 0) {
-                        hit_count = td3_corpus_hybrid_search(corpus, search_buf, NULL, 15u, hit_indices, hit_sims);
-                        for (size_t h = 0; h < hit_count; ++h) search_mask[hit_indices[h]] = true;
+                        hit_count = td3_corpus_hybrid_search(corpus, search_buf, NULL, 32u, hit_indices, hit_sims);
+                        for (size_t h = 0; h < hit_count; ++h) {
+                            search_mask[hit_indices[h]] = true;
+                            search_doc_mask[corpus->nodes[hit_indices[h]].doc_idx] = true;
+                        }
                     } else {
                         hit_count = 0;
                     }
@@ -1060,9 +1079,13 @@ int main(int argc, char **argv) {
                         has_qvec = td3_embed_batch(embedder, qtexts, qlens, 1u, qvec, &qdim);
                     }
                     hit_count = td3_corpus_hybrid_search(corpus, search_buf, has_qvec ? qvec : NULL,
-                                                         15u, hit_indices, hit_sims);
+                                                         32u, hit_indices, hit_sims);
                     memset(search_mask, 0, corpus->node_count * sizeof(bool));
-                    for (size_t h = 0; h < hit_count; ++h) search_mask[hit_indices[h]] = true;
+                    memset(search_doc_mask, 0, corpus->doc_count * sizeof(bool));
+                    for (size_t h = 0; h < hit_count; ++h) {
+                        search_mask[hit_indices[h]] = true;
+                        search_doc_mask[corpus->nodes[hit_indices[h]].doc_idx] = true;
+                    }
                     if (hit_count > 0) {
                         int64_t nc = (int64_t)hit_indices[0];
                         if (focus_mode && focus_center_node != nc && prev_vis_count > 0) {
@@ -1090,8 +1113,12 @@ int main(int argc, char **argv) {
                 search_buf[search_len] = '\0';
                 if (corpus) {
                     memset(search_mask, 0, corpus->node_count * sizeof(bool));
-                    hit_count = td3_corpus_hybrid_search(corpus, search_buf, NULL, 15u, hit_indices, hit_sims);
-                    for (size_t h = 0; h < hit_count; ++h) search_mask[hit_indices[h]] = true;
+                    memset(search_doc_mask, 0, corpus->doc_count * sizeof(bool));
+                    hit_count = td3_corpus_hybrid_search(corpus, search_buf, NULL, 32u, hit_indices, hit_sims);
+                    for (size_t h = 0; h < hit_count; ++h) {
+                        search_mask[hit_indices[h]] = true;
+                        search_doc_mask[corpus->nodes[hit_indices[h]].doc_idx] = true;
+                    }
                 }
             }
         } else {
@@ -1127,6 +1154,12 @@ int main(int argc, char **argv) {
                         auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, 3.5f));
                         autopilot = true;
                     }
+                } else if (corpus && search_len > 0) {
+                    search_len = 0;
+                    search_buf[0] = '\0';
+                    hit_count = 0;
+                    memset(search_mask, 0, corpus->node_count * sizeof(bool));
+                    memset(search_doc_mask, 0, corpus->doc_count * sizeof(bool));
                 } else if (corpus && focus_mode) {
                     focus_mode = false;
                     td3_vec3 fwd_cur;
@@ -1229,7 +1262,7 @@ int main(int argc, char **argv) {
                         if (selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
                             revealed = td3_file_tree_reveal_doc(file_tree, (int64_t)corpus->nodes[selected_node].doc_idx);
                         }
-                        tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                        tree_row_count = tree_collect_rows(file_tree, search_len > 0 ? search_doc_mask : NULL, tree_rows, file_tree->node_count);
                         if (revealed >= 0) {
                             tree_cursor_node = revealed;
                         } else if (tree_cursor_node < 0 && tree_row_count > 0) {
@@ -1245,7 +1278,7 @@ int main(int argc, char **argv) {
 
             bool enter_consumed = false;
             if (corpus && tree_open && file_tree && tree_rows) {
-                tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                tree_row_count = tree_collect_rows(file_tree, search_len > 0 ? search_doc_mask : NULL, tree_rows, file_tree->node_count);
                 if (tree_row_count > 0 && (in.arrow_up_press || in.arrow_down_press ||
                                            in.arrow_left_press || in.arrow_right_press)) {
                     size_t cur_row = 0;
@@ -1293,7 +1326,7 @@ int main(int argc, char **argv) {
                                 tree_cursor_node = tn->first_child;
                                 active_folder_node = file_tree->nodes[tree_cursor_node].is_dir ? tree_cursor_node : -1;
                             }
-                            tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                            tree_row_count = tree_collect_rows(file_tree, search_len > 0 ? search_doc_mask : NULL, tree_rows, file_tree->node_count);
                             tree_scroll_to_node(tree_rows, tree_row_count, tree_cursor_node,
                                                 tree_row_h, tree_view_h, &tree_scroll_y);
                         } else if (tn->doc_idx >= 0 && (size_t)tn->doc_idx < corpus->doc_count) {
@@ -1327,7 +1360,7 @@ int main(int argc, char **argv) {
                             tree_cursor_node = tn->parent;
                             active_folder_node = tree_cursor_node;
                         }
-                        tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                        tree_row_count = tree_collect_rows(file_tree, search_len > 0 ? search_doc_mask : NULL, tree_rows, file_tree->node_count);
                         tree_scroll_to_node(tree_rows, tree_row_count, tree_cursor_node,
                                             tree_row_h, tree_view_h, &tree_scroll_y);
                     }
@@ -1338,7 +1371,7 @@ int main(int argc, char **argv) {
                     if (tn->is_dir) {
                         tn->expanded = !tn->expanded;
                         active_folder_node = tn->expanded ? tree_cursor_node : -1;
-                        tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                        tree_row_count = tree_collect_rows(file_tree, search_len > 0 ? search_doc_mask : NULL, tree_rows, file_tree->node_count);
                         tree_scroll_to_node(tree_rows, tree_row_count, tree_cursor_node,
                                             tree_row_h, tree_view_h, &tree_scroll_y);
                         enter_consumed = true;
@@ -1400,45 +1433,6 @@ int main(int argc, char **argv) {
             }
 
             if (corpus) {
-                if (over_left && file_tree && tree_rows) {
-                    if (in.scroll_dy != 0.0f) {
-                        tree_scroll_y += in.scroll_dy * 38.0f * ui_scale;
-                        if (tree_scroll_y < 0.0f) tree_scroll_y = 0.0f;
-                    }
-                    if (in.click_event && in.click_y >= tree_top) {
-                        int64_t row_i = (int64_t)((in.click_y - tree_top + tree_scroll_y) / tree_row_h);
-                        if (row_i >= 0 && (size_t)row_i < tree_row_count) {
-                            int32_t tn_idx = tree_rows[row_i];
-                            tree_cursor_node = tn_idx;
-                            td3_tree_node *tn = &file_tree->nodes[tn_idx];
-                            if (tn->is_dir) {
-                                tn->expanded = !tn->expanded;
-                                active_folder_node = tn->expanded ? tn_idx : -1;
-                            } else if (tn->doc_idx >= 0 && (size_t)tn->doc_idx < corpus->doc_count) {
-                                active_folder_node = -1;
-                                size_t tnode = corpus->docs[tn->doc_idx].first_chunk;
-                                if (focus_mode && focus_center_node != (int64_t)tnode && prev_vis_count > 0) {
-                                    memcpy(swap_from_cards, prev_vis_cards, prev_vis_count * sizeof(card_vis_state));
-                                    swap_from_count = prev_vis_count;
-                                    swap_t = 0.0f;
-                                }
-                                bool was_focus = focus_mode;
-                                selected_node = (int64_t)tnode;
-                                focus_center_node = (int64_t)tnode;
-                                card_scroll_y = 0.0f;
-                                locked_mode = false;
-                                focus_mode = true;
-                                td3_vec3 tp = corpus->nodes[tnode].pos3d;
-                                if (!was_focus) {
-                                    capture_focus_frame(&fly_cam, tp, &focus_fwd, &focus_right, &focus_up);
-                                }
-                                auto_look_at = tp;
-                                auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, 3.5f));
-                                autopilot = true;
-                            }
-                        }
-                    }
-                }
                 if (locked_mode) {
                     if (!over_left) card_scroll_y += in.scroll_dy * 48.0f;
                     if (in.key_page_down) card_scroll_y += 620.0f * dt;
@@ -1525,6 +1519,49 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (corpus && over_left && file_tree && tree_rows) {
+            tree_row_count = tree_collect_rows(file_tree, search_len > 0 ? search_doc_mask : NULL,
+                                               tree_rows, file_tree->node_count);
+            if (in.scroll_dy != 0.0f) {
+                tree_scroll_y += in.scroll_dy * 38.0f * ui_scale;
+                if (tree_scroll_y < 0.0f) tree_scroll_y = 0.0f;
+            }
+            if (in.click_event && in.click_y >= tree_top) {
+                int64_t row_i = (int64_t)((in.click_y - tree_top + tree_scroll_y) / tree_row_h);
+                if (row_i >= 0 && (size_t)row_i < tree_row_count) {
+                    int32_t tn_idx = tree_rows[row_i];
+                    tree_cursor_node = tn_idx;
+                    td3_tree_node *tn = &file_tree->nodes[tn_idx];
+                    if (tn->is_dir) {
+                        tn->expanded = !tn->expanded;
+                        active_folder_node = tn->expanded ? tn_idx : -1;
+                    } else if (tn->doc_idx >= 0 && (size_t)tn->doc_idx < corpus->doc_count) {
+                        search_active = false;
+                        active_folder_node = -1;
+                        size_t tnode = corpus->docs[tn->doc_idx].first_chunk;
+                        if (focus_mode && focus_center_node != (int64_t)tnode && prev_vis_count > 0) {
+                            memcpy(swap_from_cards, prev_vis_cards, prev_vis_count * sizeof(card_vis_state));
+                            swap_from_count = prev_vis_count;
+                            swap_t = 0.0f;
+                        }
+                        bool was_focus = focus_mode;
+                        selected_node = (int64_t)tnode;
+                        focus_center_node = (int64_t)tnode;
+                        card_scroll_y = 0.0f;
+                        locked_mode = false;
+                        focus_mode = true;
+                        td3_vec3 tp = corpus->nodes[tnode].pos3d;
+                        if (!was_focus) {
+                            capture_focus_frame(&fly_cam, tp, &focus_fwd, &focus_right, &focus_up);
+                        }
+                        auto_look_at = tp;
+                        auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, 3.5f));
+                        autopilot = true;
+                    }
+                }
+            }
+        }
+
         if (corpus) {
             if (autopilot) {
                 float alerp = 1.0f - expf(-5.5f * dt);
@@ -1576,6 +1613,9 @@ int main(int argc, char **argv) {
             if (target_move <= 0.0f && move_blend < 0.005f) move_blend = 0.0f;
         }
 
+        int32_t ti_cx_log = 16 + (int32_t)(8u + search_len) * 9;
+        td3_wl_set_text_input(wl, search_active, ti_cx_log, 10, 2, 22);
+
         td3_mat4 view_proj = corpus
             ? td3_mat4_mul(td3_fly_camera_proj(&fly_cam, right_aspect), td3_fly_camera_view(&fly_cam))
             : td3_mat4_mul(td3_camera_proj(&cam, right_aspect), td3_camera_view(&cam));
@@ -1613,6 +1653,15 @@ int main(int argc, char **argv) {
                                         swap_t = 0.0f;
                                     }
                                     bool was_focus = focus_mode;
+                                    if (search_active || search_len > 0) {
+                                        search_active = false;
+                                        search_len = 0;
+                                        search_buf[0] = '\0';
+                                        hit_count = 0;
+                                        memset(search_mask, 0, corpus->node_count * sizeof(bool));
+                                        memset(search_doc_mask, 0, corpus->doc_count * sizeof(bool));
+                                        last_selected_doc = -1;
+                                    }
                                     selected_node = (int64_t)tnode;
                                     focus_center_node = (int64_t)tnode;
                                     card_scroll_y = 0.0f;
@@ -1666,6 +1715,15 @@ int main(int argc, char **argv) {
                 }
                 if (best_i >= 0) {
                     bool was_focus = focus_mode;
+                    if (search_active || search_len > 0) {
+                        search_active = false;
+                        search_len = 0;
+                        search_buf[0] = '\0';
+                        hit_count = 0;
+                        memset(search_mask, 0, corpus->node_count * sizeof(bool));
+                        memset(search_doc_mask, 0, corpus->doc_count * sizeof(bool));
+                        last_selected_doc = -1;
+                    }
                     if (focus_mode && focus_center_node != best_i && prev_vis_count > 0) {
                         memcpy(swap_from_cards, prev_vis_cards, prev_vis_count * sizeof(card_vis_state));
                         swap_from_count = prev_vis_count;
@@ -1777,7 +1835,7 @@ int main(int argc, char **argv) {
                             tree_cursor_node = revealed;
                         }
                         if (tree_open && revealed >= 0) {
-                            size_t vc = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                            size_t vc = tree_collect_rows(file_tree, search_len > 0 ? search_doc_mask : NULL, tree_rows, file_tree->node_count);
                             tree_scroll_to_node(tree_rows, vc, revealed, tree_row_h, tree_view_h, &tree_scroll_y);
                         }
                     }
@@ -2292,7 +2350,7 @@ int main(int argc, char **argv) {
                                    (float)split_x - div_w, hud_h, (float)split_x, (float)fb_h,
                                    (td3_vec4){0.24f, 0.30f, 0.40f, 1.0f});
 
-                tree_row_count = td3_file_tree_visible(file_tree, tree_rows, file_tree->node_count);
+                tree_row_count = tree_collect_rows(file_tree, search_len > 0 ? search_doc_mask : NULL, tree_rows, file_tree->node_count);
                 float content_h = (float)tree_row_count * tree_row_h;
                 float max_ts = content_h > tree_view_h ? (content_h - tree_view_h) : 0.0f;
                 if (tree_scroll_y > max_ts) tree_scroll_y = max_ts;
@@ -2336,7 +2394,8 @@ int main(int argc, char **argv) {
                     td3_vec4 tcol;
                     float tx = indent;
                     if (tn->is_dir) {
-                        snprintf(line, sizeof(line), "%s %s", tn->expanded ? "v" : ">", tn->name);
+                        bool show_open = (search_len > 0) || tn->expanded;
+                        snprintf(line, sizeof(line), "%s %s", show_open ? "v" : ">", tn->name);
                         tcol = is_cursor
                             ? (td3_vec4){0.94f, 0.97f, 1.0f, 1.0f}
                             : (td3_vec4){0.82f, 0.88f, 0.96f, 0.95f};
@@ -2353,9 +2412,11 @@ int main(int argc, char **argv) {
                         snprintf(line, sizeof(line), "%s", tn->name);
                         tcol = is_sel_doc
                             ? (td3_vec4){1.0f, 0.95f, 0.80f, 1.0f}
-                            : (is_cursor
-                                ? (td3_vec4){0.92f, 0.96f, 1.0f, 1.0f}
-                                : (td3_vec4){0.74f, 0.78f, 0.85f, 0.92f});
+                            : ((search_len > 0)
+                                ? (td3_vec4){1.0f, 0.90f, 0.42f, 1.0f}
+                                : (is_cursor
+                                    ? (td3_vec4){0.92f, 0.96f, 1.0f, 1.0f}
+                                    : (td3_vec4){0.74f, 0.78f, 0.85f, 0.92f}));
                     }
                     lt_count += emit_hud_text(hud_sans, &frame_arena, line,
                                               tx, y0 + text_y_off, tcol,
@@ -2529,9 +2590,15 @@ int main(int argc, char **argv) {
 
             char status[384];
             if (search_active) {
-                snprintf(status, sizeof(status),
-                         "Search: %s_   (Enter: Semantic Search | Esc: Cancel | %zu hits)",
-                         search_buf, hit_count);
+                if (in.preedit_len > 0) {
+                    snprintf(status, sizeof(status),
+                             "Search: %s[%s]_   (Enter: Semantic Search | Esc: Cancel | %zu hits)",
+                             search_buf, in.preedit_buf, hit_count);
+                } else {
+                    snprintf(status, sizeof(status),
+                             "Search: %s_   (Enter: Semantic Search | Esc: Cancel | %zu hits)",
+                             search_buf, hit_count);
+                }
             } else {
                 const char *sel_title = (selected_node >= 0 && (size_t)selected_node < corpus->node_count)
                     ? corpus->docs[corpus->nodes[selected_node].doc_idx].title
@@ -2636,6 +2703,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    td3_free(search_doc_mask);
     td3_free(search_mask);
     td3_free(img2d_buf);
     td3_free(img3d_buf);

@@ -48,6 +48,7 @@ td3_add_wayland_protocol(WL_PROTOCOL_FILES "stable/xdg-shell/xdg-shell.xml" "xdg
 td3_add_wayland_protocol(WL_PROTOCOL_FILES "unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" "xdg-decoration-unstable-v1")
 td3_add_wayland_protocol(WL_PROTOCOL_FILES "staging/fractional-scale/fractional-scale-v1.xml" "fractional-scale-v1")
 td3_add_wayland_protocol(WL_PROTOCOL_FILES "stable/viewporter/viewporter.xml" "viewporter")
+td3_add_wayland_protocol(WL_PROTOCOL_FILES "unstable/text-input/text-input-unstable-v3.xml" "text-input-unstable-v3")
 
 add_library(td3_wl_protocols STATIC ${WL_PROTOCOL_FILES})
 target_include_directories(td3_wl_protocols PUBLIC "${WL_GEN_DIR}")

@@ -1376,3 +1376,52 @@ size_t td3_file_tree_visible(const td3_file_tree *tree, int32_t *out_indices, si
     tree_collect_visible(tree, tree->first_root, out_indices, max_out, &count);
     return count;
 }
+
+static void tree_collect_filtered(
+    const td3_file_tree *tree,
+    int32_t idx,
+    const bool *keep,
+    int32_t *out_indices,
+    size_t max_out,
+    size_t *io_count
+) {
+    while (idx >= 0 && *io_count < max_out) {
+        const td3_tree_node *n = &tree->nodes[idx];
+        if (keep[idx]) {
+            out_indices[(*io_count)++] = idx;
+            if (n->is_dir && n->first_child >= 0) {
+                tree_collect_filtered(tree, n->first_child, keep, out_indices, max_out, io_count);
+            }
+        }
+        idx = n->next_sibling;
+    }
+}
+
+size_t td3_file_tree_visible_filtered(
+    const td3_file_tree *tree,
+    const bool *doc_mask,
+    int32_t *out_indices,
+    size_t max_out
+) {
+    if (!tree || !out_indices || max_out == 0) return 0;
+    if (!doc_mask) return td3_file_tree_visible(tree, out_indices, max_out);
+    if (tree->node_count == 0) return 0;
+
+    bool *keep = (bool *)td3_calloc(tree->node_count, sizeof(bool));
+    for (size_t d = 0; d < tree->doc_count; ++d) {
+        if (!doc_mask[d]) continue;
+        int32_t ni = tree->doc_to_node[d];
+        if (ni < 0 || (size_t)ni >= tree->node_count) continue;
+        keep[ni] = true;
+        int32_t p = tree->nodes[ni].parent;
+        while (p >= 0 && (size_t)p < tree->node_count && !keep[p]) {
+            keep[p] = true;
+            p = tree->nodes[p].parent;
+        }
+    }
+
+    size_t count = 0;
+    tree_collect_filtered(tree, tree->first_root, keep, out_indices, max_out, &count);
+    td3_free(keep);
+    return count;
+}

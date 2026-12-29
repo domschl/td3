@@ -56,7 +56,7 @@ Camera control keys use physical keycodes (layout-independent across QWERTY/QWER
 | Middle / right drag | Pan |
 | Scroll | Zoom (or scroll document in Locked mode) |
 | `PageUp` / `PageDown` (or `W` / `S`) | Scroll locked 3D document |
-| `/` | Search corpus (press `Enter` for semantic search) |
+| `/` | Search corpus & filter open file tree (supports Compose/IME; `Enter` for semantic search, `Esc` to clear) |
 | `Space` | Toggle Focus Dome mode (centers main doc with neighbor sphere) |
 | `Alt` + `WASD` / Arrows | Select document on the concave Focus sphere |
 | `Enter` | Center selected doc / lock onto center doc for 3D scrolling |
