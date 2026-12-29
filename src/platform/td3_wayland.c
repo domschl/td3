@@ -216,6 +216,7 @@ static void kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32
     if (wl->xkb_keymap) xkb_keymap_unref(wl->xkb_keymap);
     wl->xkb_keymap = km;
     wl->xkb_state = st;
+    wl->input.key_shift = wl->input.key_alt = wl->input.key_ctrl = false;
 }
 
 static void kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *s, struct wl_array *keys) {}
@@ -439,18 +440,6 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         case XKB_KEY_slash:
             if (pressed) wl->input.key_slash = true;
             break;
-        case XKB_KEY_Shift_L:
-        case XKB_KEY_Shift_R:
-            wl->input.key_shift = pressed;
-            break;
-        case XKB_KEY_Alt_L:
-        case XKB_KEY_Alt_R:
-            wl->input.key_alt = pressed;
-            break;
-        case XKB_KEY_Control_L:
-        case XKB_KEY_Control_R:
-            wl->input.key_ctrl = pressed;
-            break;
         case XKB_KEY_Page_Up:
             wl->input.key_page_up = pressed;
             break;
@@ -530,6 +519,9 @@ static void kb_modifiers(
     td3_wayland *wl = (td3_wayland *)data;
     if (wl->xkb_state) {
         xkb_state_update_mask(wl->xkb_state, dep, lat, lock, 0, 0, group);
+        wl->input.key_shift = xkb_state_mod_name_is_active(wl->xkb_state, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
+        wl->input.key_alt = xkb_state_mod_name_is_active(wl->xkb_state, XKB_MOD_NAME_ALT, XKB_STATE_MODS_EFFECTIVE) > 0;
+        wl->input.key_ctrl = xkb_state_mod_name_is_active(wl->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
     }
 }
 static void kb_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {
