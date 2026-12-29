@@ -1288,6 +1288,429 @@ static td3_box *layout_block(
     return make_glue(arena, 0.0f, 0.0f, 0.0f);
 }
 
+static float measure_utf8_advance(
+    const td3_font_set *fonts,
+    td3_font_id fid,
+    const char *s,
+    size_t len,
+    td3_arena *arena
+) {
+    if (!s || len == 0 || !fonts->faces[fid]) return 0.0f;
+    td3_shaped_glyph *glyphs = NULL;
+    size_t gcount = 0;
+    float adv = 0.0f;
+    if (!td3_font_shape_utf8(fonts->faces[fid], s, len, arena, &glyphs, &gcount, &adv)) {
+        return 0.0f;
+    }
+    return adv;
+}
+
+static size_t snap_utf8_boundary(const char *s, size_t len, size_t pos) {
+    if (pos >= len) return len;
+    while (pos > 0 && (((unsigned char)s[pos]) & 0xC0u) == 0x80u) {
+        pos--;
+    }
+    return pos;
+}
+
+static td3_box *layout_raw_edit_block(
+    const td3_doc *doc,
+    size_t range_start,
+    size_t range_end,
+    const td3_font_set *fonts,
+    float max_width,
+    td3_live_edit_state *edit,
+    td3_arena *arena
+) {
+    if (range_start > doc->src_len) range_start = doc->src_len;
+    if (range_end > doc->src_len) range_end = doc->src_len;
+    if (range_end < range_start) range_end = range_start;
+
+    td3_box *vbox = new_box(arena, TD3_BOX_VBOX);
+    vbox->has_bg = true;
+    vbox->bg_color = (td3_vec4){0.10f, 0.13f, 0.19f, 0.96f};
+    vbox->bg_pad_x = 8.0f;
+    vbox->bg_pad_y = 6.0f;
+
+    td3_font_metrics fm = td3_font_face_metrics(fonts->faces[TD3_FONT_MONO]);
+    float line_h = fm.line_height > 0.0f ? (fm.line_height + 2.0f) : 22.0f;
+    float wrap_w = max_width - 12.0f;
+    if (wrap_w < 120.0f) wrap_w = 120.0f;
+    float text_x = 8.0f;
+
+    td3_box *tail = NULL;
+    float y = 0.0f;
+    size_t pos = range_start;
+    for (;;) {
+        size_t nl = pos;
+        while (nl < range_end && doc->src[nl] != '\n') {
+            nl++;
+        }
+
+        size_t seg = pos;
+        for (;;) {
+            size_t seg_end = nl;
+            bool wrapped = false;
+            if (nl > seg) {
+                float full_w = measure_utf8_advance(fonts, TD3_FONT_MONO, doc->src + seg, nl - seg, arena);
+                if (full_w > wrap_w) {
+                    /* Estimate wrap point proportionally, then back up to a UTF-8 boundary that fits */
+                    size_t est = seg + (size_t)((float)(nl - seg) * (wrap_w / full_w));
+                    if (est <= seg) est = seg + 1u;
+                    if (est > nl) est = nl;
+                    est = snap_utf8_boundary(doc->src, nl, est);
+                    while (est > seg + 1u &&
+                           measure_utf8_advance(fonts, TD3_FONT_MONO, doc->src + seg, est - seg, arena) > wrap_w) {
+                        est = snap_utf8_boundary(doc->src, nl, est - 1u);
+                    }
+                    if (est <= seg) {
+                        est = seg + 1u;
+                        while (est < nl && (((unsigned char)doc->src[est]) & 0xC0u) == 0x80u) est++;
+                    }
+                    /* Prefer breaking on a space if reasonably close */
+                    size_t sp = est;
+                    while (sp > seg + 1u && (est - sp) < 24u && doc->src[sp - 1u] != ' ') sp--;
+                    if (sp > seg + 1u && doc->src[sp - 1u] == ' ') est = sp;
+                    seg_end = est;
+                    wrapped = (seg_end < nl);
+                }
+            }
+
+            /* Selection highlight on this visual line */
+            if (edit->sel_start < edit->sel_end &&
+                edit->sel_end > seg && edit->sel_start < seg_end) {
+                size_t ov0 = edit->sel_start > seg ? edit->sel_start : seg;
+                size_t ov1 = edit->sel_end < seg_end ? edit->sel_end : seg_end;
+                float sx0 = text_x + measure_utf8_advance(fonts, TD3_FONT_MONO, doc->src + seg, ov0 - seg, arena);
+                float sx1 = text_x + measure_utf8_advance(fonts, TD3_FONT_MONO, doc->src + seg, ov1 - seg, arena);
+                if (sx1 < sx0 + 4.0f) sx1 = sx0 + 4.0f;
+                td3_box *sb = make_rule(arena, sx1 - sx0, line_h, 0.0f, (td3_vec4){0.24f, 0.44f, 0.74f, 0.55f});
+                sb->x = sx0;
+                sb->y = y;
+                box_add_child(vbox, &tail, sb);
+            }
+
+            bool caret_here = (!edit->out_has_cursor &&
+                               edit->cursor >= seg &&
+                               (wrapped ? (edit->cursor < seg_end) : (edit->cursor <= seg_end)));
+
+            const char *line_txt = doc->src + seg;
+            size_t line_len = seg_end - seg;
+            float pre_w = 0.0f;
+            float pre_off = 0.0f;
+            if (caret_here && edit->preedit && edit->preedit_len > 0) {
+                size_t off = edit->cursor - seg;
+                size_t comb_len = line_len + edit->preedit_len;
+                char *comb = (char *)td3_arena_alloc(arena, comb_len + 1u, 1u);
+                if (off > 0) memcpy(comb, line_txt, off);
+                memcpy(comb + off, edit->preedit, edit->preedit_len);
+                if (line_len > off) memcpy(comb + off + edit->preedit_len, line_txt + off, line_len - off);
+                comb[comb_len] = '\0';
+                pre_off = measure_utf8_advance(fonts, TD3_FONT_MONO, line_txt, off, arena);
+                pre_w = measure_utf8_advance(fonts, TD3_FONT_MONO, edit->preedit, edit->preedit_len, arena);
+                line_txt = comb;
+                line_len = comb_len;
+            }
+
+            td3_box *run = make_glyph_run(arena, fonts, TD3_FONT_MONO, line_txt, line_len,
+                                          (td3_vec4){0.92f, 0.95f, 1.0f, 1.0f}, true,
+                                          (uint32_t)seg, (uint32_t)seg_end);
+            run->x = text_x;
+            run->y = y;
+            if (run->height + run->depth < line_h) {
+                run->height = fm.ascender > 0.0f ? fm.ascender : (line_h * 0.78f);
+                run->depth = line_h - run->height;
+            }
+            box_add_child(vbox, &tail, run);
+
+            if (caret_here) {
+                float cx = text_x + (edit->preedit_len > 0
+                    ? (pre_off + pre_w)
+                    : measure_utf8_advance(fonts, TD3_FONT_MONO, doc->src + seg, edit->cursor - seg, arena));
+                if (pre_w > 0.0f) {
+                    td3_box *ul = make_rule(arena, pre_w, 1.5f, 0.0f, (td3_vec4){0.98f, 0.86f, 0.35f, 0.90f});
+                    ul->x = text_x + pre_off;
+                    ul->y = y + line_h - 2.0f;
+                    box_add_child(vbox, &tail, ul);
+                }
+                td3_box *cur = make_rule(arena, 2.0f, line_h, 0.0f, (td3_vec4){0.98f, 0.86f, 0.35f, 1.0f});
+                cur->x = cx;
+                cur->y = y;
+                box_add_child(vbox, &tail, cur);
+
+                edit->out_cursor_x = cx;
+                edit->out_cursor_y = y;
+                edit->out_cursor_h = line_h;
+                edit->out_has_cursor = true;
+            }
+
+            y += line_h;
+            if (!wrapped) break;
+            seg = seg_end;
+        }
+
+        if (nl >= range_end) break;
+        pos = nl + 1u;
+    }
+
+    if (y < line_h) y = line_h;
+    td3_box *accent = make_rule(arena, 3.0f, y, 0.0f, (td3_vec4){0.42f, 0.74f, 1.0f, 0.95f});
+    accent->x = -2.0f;
+    accent->y = 0.0f;
+    box_add_child(vbox, &tail, accent);
+
+    vbox->width = max_width;
+    vbox->height = y;
+    vbox->depth = 0.0f;
+    return vbox;
+}
+
+static void box_shift_bytes(td3_box *b, uint32_t offset) {
+    if (!b || offset == 0) return;
+    if (b->has_source) {
+        b->byte_start += offset;
+        b->byte_end += offset;
+    }
+    for (td3_box *c = b->first_child; c; c = c->next) {
+        box_shift_bytes(c, offset);
+    }
+}
+
+static bool slice_has_non_ws(const char *s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') return true;
+    }
+    return false;
+}
+
+static void emit_rendered_slice(
+    const char *slice,
+    size_t slice_len,
+    uint32_t base_offset,
+    const td3_font_set *fonts,
+    float max_width,
+    const char *base_dir,
+    const char *root_dir,
+    td3_arena *arena,
+    td3_box *root,
+    td3_box **tail,
+    float *io_y,
+    float gap
+) {
+    if (!slice || slice_len == 0 || !slice_has_non_ws(slice, slice_len)) return;
+    td3_doc *sub = td3_parse_document(slice, slice_len, arena);
+    if (!sub) return;
+    for (const td3_block *sb = sub->first_block; sb; sb = sb->next) {
+        td3_box *b = layout_block(sb, fonts, max_width, base_dir, root_dir, arena);
+        box_shift_bytes(b, base_offset);
+        b->x = 0.0f;
+        b->y = *io_y;
+        *io_y += b->height + b->depth + gap;
+        box_add_child(root, tail, b);
+    }
+}
+
+static void emit_gap_lines(
+    const td3_doc *doc,
+    size_t gap_start,
+    size_t gap_end,
+    const td3_font_set *fonts,
+    float max_width,
+    float mono_line_h,
+    td3_live_edit_state *edit,
+    td3_arena *arena,
+    td3_box *root,
+    td3_box **tail,
+    float *io_y
+) {
+    if (gap_end > doc->src_len) gap_end = doc->src_len;
+    size_t gl_s = gap_start;
+    while (gl_s < gap_end) {
+        size_t gl_e = gl_s;
+        while (gl_e < gap_end && doc->src[gl_e] != '\n') gl_e++;
+        size_t gl_c = (gl_e > gl_s && doc->src[gl_e - 1u] == '\r') ? (gl_e - 1u) : gl_e;
+        if (!edit->out_has_cursor && edit->cursor >= gl_s && edit->cursor <= gl_e) {
+            td3_box *gb = layout_raw_edit_block(doc, gl_s, gl_c, fonts, max_width, edit, arena);
+            gb->x = 0.0f;
+            gb->y = *io_y;
+            if (edit->out_has_cursor) edit->out_cursor_y += *io_y;
+            *io_y += gb->height + gb->depth;
+            box_add_child(root, tail, gb);
+        } else {
+            td3_box *sp = new_box(arena, TD3_BOX_VBOX);
+            sp->x = 0.0f;
+            sp->y = *io_y;
+            sp->width = max_width;
+            sp->height = mono_line_h;
+            sp->depth = 0.0f;
+            sp->has_source = true;
+            sp->byte_start = (uint32_t)gl_s;
+            sp->byte_end = (uint32_t)gl_c;
+            *io_y += mono_line_h;
+            box_add_child(root, tail, sp);
+        }
+        if (gl_e >= gap_end) break;
+        gl_s = gl_e + 1u;
+    }
+}
+
+td3_box *td3_layout_document_live(
+    const td3_doc *doc,
+    const td3_font_set *fonts,
+    float max_width,
+    const char *base_dir,
+    const char *root_dir,
+    td3_live_edit_state *edit,
+    td3_arena *arena
+) {
+    if (!edit || !edit->active) {
+        return td3_layout_document_ex(doc, fonts, max_width, base_dir, root_dir, arena);
+    }
+
+    td3_font_metrics mono_fm = td3_font_face_metrics(fonts->faces[TD3_FONT_MONO]);
+    float mono_line_h = mono_fm.line_height > 0.0f ? (mono_fm.line_height + 2.0f) : 22.0f;
+
+    edit->out_has_cursor = false;
+    edit->out_cursor_x = 0.0f;
+    edit->out_cursor_y = 0.0f;
+    edit->out_cursor_h = mono_line_h;
+
+    td3_box *root = new_box(arena, TD3_BOX_VBOX);
+    root->has_bg = true;
+    root->bg_color = COL_CARD_BG;
+    root->bg_pad_x = 24.0f;
+    root->bg_pad_y = 22.0f;
+
+    td3_box *tail = NULL;
+    float y = 0.0f;
+    size_t prev_end = 0;
+
+    if (doc->frontmatter.present) {
+        bool fm_ends_nl = (doc->frontmatter.byte_end > doc->frontmatter.byte_start &&
+                           doc->frontmatter.byte_end <= doc->src_len &&
+                           doc->src[doc->frontmatter.byte_end - 1u] == '\n');
+        bool cur_in_fm = (edit->cursor >= doc->frontmatter.byte_start &&
+                          (fm_ends_nl ? (edit->cursor < doc->frontmatter.byte_end)
+                                      : (edit->cursor <= doc->frontmatter.byte_end)));
+        if (cur_in_fm) {
+            size_t fm_raw_end = doc->frontmatter.byte_end;
+            if (fm_raw_end > doc->frontmatter.byte_start && doc->src[fm_raw_end - 1u] == '\n') fm_raw_end--;
+            if (fm_raw_end > doc->frontmatter.byte_start && doc->src[fm_raw_end - 1u] == '\r') fm_raw_end--;
+            td3_box *fb = layout_raw_edit_block(doc, doc->frontmatter.byte_start,
+                                                fm_raw_end, fonts, max_width, edit, arena);
+            fb->x = 0.0f;
+            fb->y = y;
+            if (edit->out_has_cursor) edit->out_cursor_y += y;
+            y += fb->height + fb->depth + 4.0f;
+            box_add_child(root, &tail, fb);
+        } else if (doc->frontmatter.title || doc->frontmatter.context) {
+            const char *meta = doc->frontmatter.context ? doc->frontmatter.context : doc->frontmatter.uuid;
+            if (meta && meta[0]) {
+                td3_box *mb = make_glyph_run(arena, fonts, TD3_FONT_MONO, meta, strlen(meta), COL_MUTED,
+                                             true, doc->frontmatter.byte_start, doc->frontmatter.byte_end);
+                mb->x = 0.0f;
+                mb->y = y;
+                y += mb->height + mb->depth + 4.0f;
+                box_add_child(root, &tail, mb);
+            }
+        }
+        prev_end = doc->frontmatter.byte_end;
+    }
+
+    for (const td3_block *blk = doc->first_block; blk; blk = blk->next) {
+        if (blk->byte_start > prev_end) {
+            emit_gap_lines(doc, prev_end, blk->byte_start, fonts, max_width, mono_line_h,
+                           edit, arena, root, &tail, &y);
+        }
+
+        bool was_placed = edit->out_has_cursor;
+        bool ends_with_nl = (blk->byte_end > blk->byte_start && blk->byte_end <= doc->src_len &&
+                             doc->src[blk->byte_end - 1u] == '\n');
+        bool cursor_in_blk = (!was_placed && edit->cursor >= blk->byte_start &&
+                              (ends_with_nl ? (edit->cursor < blk->byte_end) : (edit->cursor <= blk->byte_end)));
+
+        if (cursor_in_blk) {
+            if (blk->kind == TD3_BLK_CODE_FENCE ||
+                blk->kind == TD3_BLK_MATH_DISPLAY ||
+                blk->kind == TD3_BLK_TABLE) {
+                size_t raw_end = blk->byte_end;
+                if (raw_end > blk->byte_start && raw_end <= doc->src_len && doc->src[raw_end - 1u] == '\n') raw_end--;
+                if (raw_end > blk->byte_start && raw_end <= doc->src_len && doc->src[raw_end - 1u] == '\r') raw_end--;
+                td3_box *b = layout_raw_edit_block(doc, blk->byte_start, raw_end,
+                                                   fonts, max_width, edit, arena);
+                b->x = 0.0f;
+                b->y = y;
+                if (edit->out_has_cursor) edit->out_cursor_y += y;
+                y += b->height + b->depth + 4.0f;
+                box_add_child(root, &tail, b);
+            } else {
+                /* Line-level Live Preview: render surrounding lines, keep only cursor line raw */
+                size_t ls = edit->cursor;
+                if (ls > blk->byte_end) ls = blk->byte_end;
+                while (ls > blk->byte_start && doc->src[ls - 1u] != '\n') ls--;
+                size_t le = edit->cursor;
+                if (le > blk->byte_end) le = blk->byte_end;
+                while (le < blk->byte_end && doc->src[le] != '\n') le++;
+                size_t lc = (le > ls && doc->src[le - 1u] == '\r') ? (le - 1u) : le;
+
+                if (ls > blk->byte_start) {
+                    emit_rendered_slice(doc->src + blk->byte_start, ls - blk->byte_start,
+                                        blk->byte_start, fonts, max_width, base_dir, root_dir,
+                                        arena, root, &tail, &y, 4.0f);
+                }
+
+                td3_box *cb = layout_raw_edit_block(doc, ls, lc, fonts, max_width, edit, arena);
+                cb->x = 0.0f;
+                cb->y = y;
+                if (edit->out_has_cursor) edit->out_cursor_y += y;
+                y += cb->height + cb->depth + 4.0f;
+                box_add_child(root, &tail, cb);
+
+                size_t after_s = (le < blk->byte_end && doc->src[le] == '\n') ? (le + 1u) : le;
+                if (blk->byte_end > after_s) {
+                    emit_rendered_slice(doc->src + after_s, blk->byte_end - after_s,
+                                        (uint32_t)after_s, fonts, max_width, base_dir, root_dir,
+                                        arena, root, &tail, &y, 4.0f);
+                }
+            }
+        } else {
+            td3_box *b = layout_block(blk, fonts, max_width, base_dir, root_dir, arena);
+            b->x = 0.0f;
+            b->y = y;
+            y += b->height + b->depth + 4.0f;
+            box_add_child(root, &tail, b);
+        }
+        prev_end = blk->byte_end;
+    }
+
+    if (doc->src_len > prev_end) {
+        emit_gap_lines(doc, prev_end, doc->src_len, fonts, max_width, mono_line_h,
+                       edit, arena, root, &tail, &y);
+    }
+
+    if (!edit->out_has_cursor) {
+        size_t ls = edit->cursor;
+        if (ls > doc->src_len) ls = doc->src_len;
+        while (ls > 0 && doc->src[ls - 1u] != '\n') ls--;
+        size_t le = edit->cursor;
+        if (le > doc->src_len) le = doc->src_len;
+        while (le < doc->src_len && doc->src[le] != '\n') le++;
+        size_t lc = (le > ls && doc->src[le - 1u] == '\r') ? (le - 1u) : le;
+        td3_box *eb = layout_raw_edit_block(doc, ls, lc, fonts, max_width, edit, arena);
+        eb->x = 0.0f;
+        eb->y = y;
+        if (edit->out_has_cursor) edit->out_cursor_y += y;
+        y += eb->height + eb->depth + 4.0f;
+        box_add_child(root, &tail, eb);
+    }
+
+    root->width = max_width;
+    root->height = y;
+    root->depth = 0.0f;
+    return root;
+}
+
 td3_box *td3_layout_document_ex(
     const td3_doc *doc,
     const td3_font_set *fonts,
@@ -1782,4 +2205,88 @@ const char *td3_layout_hit_test_link(const td3_box *root, float x, float y) {
 bool td3_layout_hit_test(const td3_box *root, float x, float y, uint32_t *out_byte_offset) {
     if (!root || !out_byte_offset) return false;
     return hit_test_inner(root, 0.0f, 0.0f, x, y, out_byte_offset);
+}
+
+typedef struct byte_hit_state {
+    bool exact;
+    float best_dist_y;
+    float best_dist_x;
+    size_t best_byte;
+} byte_hit_state;
+
+static void hit_test_byte_inner(
+    const td3_box *b,
+    float px,
+    float py,
+    float tx,
+    float ty,
+    byte_hit_state *st
+) {
+    float x = px + b->x;
+    float y = py + b->y;
+    bool visited_child_src = false;
+    for (const td3_box *c = b->first_child; c; c = c->next) {
+        size_t prev_b = st->best_byte;
+        bool prev_e = st->exact;
+        hit_test_byte_inner(c, x, y, tx, ty, st);
+        if (st->exact && (!prev_e || st->best_byte != prev_b)) {
+            visited_child_src = true;
+        }
+    }
+    if (b->has_source && b->byte_end >= b->byte_start && !visited_child_src) {
+        float top = y;
+        float bot = y + b->height + b->depth;
+        if (bot < top + 1.0f) bot = top + 1.0f;
+        float dy = 0.0f;
+        if (ty < top) dy = top - ty;
+        else if (ty > bot) dy = ty - bot;
+
+        float dx = 0.0f;
+        if (tx < x) dx = x - tx;
+        else if (tx > x + b->width) dx = tx - (x + b->width);
+
+        bool better = false;
+        if (dy == 0.0f && dx == 0.0f) {
+            if (!st->exact || b->kind == TD3_BOX_GLYPH_RUN) better = true;
+        } else if (!st->exact) {
+            if (dy < st->best_dist_y - 0.5f ||
+                (fabsf(dy - st->best_dist_y) <= 0.5f && dx < st->best_dist_x)) {
+                better = true;
+            }
+        }
+        if (better) {
+            size_t span = (size_t)(b->byte_end - b->byte_start);
+            size_t off = b->byte_start;
+            if (span > 0 && b->width > 1.0f) {
+                float u = (tx - x) / b->width;
+                if (u < 0.0f) u = 0.0f;
+                if (u > 1.0f) u = 1.0f;
+                off = b->byte_start + (size_t)lroundf(u * (float)span);
+            }
+            st->best_byte = off;
+            st->best_dist_y = dy;
+            st->best_dist_x = dx;
+            if (dy == 0.0f && dx == 0.0f && b->kind == TD3_BOX_GLYPH_RUN) {
+                st->exact = true;
+            }
+        }
+    }
+}
+
+size_t td3_layout_hit_test_byte(
+    const td3_box *root,
+    const char *src,
+    size_t src_len,
+    float local_x,
+    float local_y
+) {
+    if (!root || !src || src_len == 0) return 0;
+    byte_hit_state st = {
+        .exact = false,
+        .best_dist_y = 1e9f,
+        .best_dist_x = 1e9f,
+        .best_byte = 0,
+    };
+    hit_test_byte_inner(root, 0.0f, 0.0f, local_x, local_y, &st);
+    return snap_utf8_boundary(src, src_len, st.best_byte);
 }

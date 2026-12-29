@@ -94,6 +94,7 @@ add_library(td3_doc STATIC
     src/doc/td3_parse.c
     src/doc/td3_image.c
     src/doc/td3_layout.c
+    src/doc/td3_editor.c
 )
 target_include_directories(td3_doc PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_compile_options(td3_doc PRIVATE ${TD3_WARNINGS})
@@ -193,6 +194,12 @@ target_include_directories(test_layout PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAK
 target_compile_options(test_layout PRIVATE ${TD3_WARNINGS})
 target_link_libraries(test_layout PRIVATE td3_doc)
 add_test(NAME test_layout COMMAND test_layout)
+
+add_executable(test_editor tests/test_editor.c)
+target_include_directories(test_editor PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(test_editor PRIVATE ${TD3_WARNINGS})
+target_link_libraries(test_editor PRIVATE td3_doc)
+add_test(NAME test_editor COMMAND test_editor)
 
 add_executable(test_sem tests/test_sem.c)
 target_include_directories(test_sem PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")

@@ -467,6 +467,49 @@ static void test_file_tree(void) {
     rmdir(dir);
 }
 
+static void test_umap_incremental(void) {
+    const size_t n = 22u;
+    const uint32_t dim = 8u;
+    float *emb = (float *)td3_calloc(n * dim, sizeof(float));
+    td3_vec3 pos[22];
+    uint32_t cls[22];
+    bool anchor[22];
+
+    for (size_t i = 0; i < 10u; ++i) {
+        emb[i * dim + 0u] = 1.0f;
+        pos[i] = (td3_vec3){-6.0f, (float)i * 0.1f, 0.0f};
+        cls[i] = 2u;
+        anchor[i] = true;
+    }
+    for (size_t i = 10u; i < 20u; ++i) {
+        emb[i * dim + 1u] = 1.0f;
+        pos[i] = (td3_vec3){6.0f, (float)(i - 10u) * 0.1f, 0.0f};
+        cls[i] = 5u;
+        anchor[i] = true;
+    }
+    /* New node 20 matches cluster 2; new node 21 matches cluster 5 */
+    emb[20u * dim + 0u] = 1.0f;
+    pos[20u] = (td3_vec3){0.0f, 0.0f, 0.0f};
+    cls[20u] = 0u;
+    anchor[20u] = false;
+
+    emb[21u * dim + 1u] = 1.0f;
+    pos[21u] = (td3_vec3){0.0f, 0.0f, 0.0f};
+    cls[21u] = 0u;
+    anchor[21u] = false;
+
+    size_t placed = td3_umap_place_incremental(emb, n, dim, anchor, 5u, pos, cls);
+    TD3_ASSERT_EQ(placed, 2u);
+    /* Anchors must stay untouched */
+    TD3_ASSERT(fabsf(pos[0].x - (-6.0f)) < 1e-5f && cls[0] == 2u);
+    TD3_ASSERT(fabsf(pos[10].x - 6.0f) < 1e-5f && cls[10] == 5u);
+    /* New nodes must land near their respective cluster and inherit cluster_id */
+    TD3_ASSERT(pos[20].x < -4.0f && cls[20] == 2u);
+    TD3_ASSERT(pos[21].x > 4.0f && cls[21] == 5u);
+
+    td3_free(emb);
+}
+
 int main(void) {
     test_corpus_cache_and_knn();
     test_oversized_block_and_masked_cache();
@@ -476,6 +519,7 @@ int main(void) {
     test_hybrid_search();
     test_file_tree();
     test_umap_clusters();
+    test_umap_incremental();
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);
     if (g_td3_test_failures != 0) return 1;

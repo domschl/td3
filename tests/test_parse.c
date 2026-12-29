@@ -131,8 +131,28 @@ static void test_frontmatter_and_blocks(void) {
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
 }
 
+static void test_table_interrupts_paragraph(void) {
+    td3_arena arena;
+    td3_arena_init(&arena, 16u * 1024u);
+    const char *src =
+        "Intro line\n"
+        "| A | B |\n"
+        "| --- | --- |\n"
+        "| 1 | 2 |\n";
+    td3_doc *doc = td3_parse_document(src, strlen(src), &arena);
+    TD3_ASSERT(doc != NULL);
+    td3_block *b = doc->first_block;
+    TD3_ASSERT(b && b->kind == TD3_BLK_PARAGRAPH);
+    b = b->next;
+    TD3_ASSERT(b && b->kind == TD3_BLK_TABLE);
+    TD3_ASSERT_EQ(b->table_rows, 2);
+    td3_arena_destroy(&arena);
+    TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
+}
+
 int main(void) {
     test_frontmatter_and_blocks();
+    test_table_interrupts_paragraph();
     if (g_td3_test_failures != 0) return 1;
     printf("test_parse: OK\n");
     return 0;

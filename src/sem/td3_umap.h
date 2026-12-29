@@ -54,4 +54,20 @@ void td3_umap_relax_node(
     td3_vec3 *io_pos3d
 );
 
+/*
+ * Differential (out-of-sample) UMAP placement: keeps all nodes with anchor_mask[i] == true
+ * fixed and places each non-anchor node at the similarity-weighted centroid of its top-k
+ * anchor neighbors, assigns its cluster_id by weighted majority vote, and runs local relaxation
+ * on the new node alone (never moving anchor nodes). Returns number of nodes placed.
+ */
+size_t td3_umap_place_incremental(
+    const float *embeddings,
+    size_t n,
+    uint32_t dim,
+    const bool *anchor_mask,
+    size_t k_neighbors,
+    td3_vec3 *io_pos3d,
+    uint32_t *io_cluster_ids
+);
+
 #endif /* TD3_UMAP_H */

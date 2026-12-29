@@ -14,12 +14,16 @@ typedef struct td3_wl_input {
     float scroll_dy;
     bool key_w, key_a, key_s, key_d, key_q, key_e, key_r, key_f;
     bool key_z, key_x, key_c;
-    bool key_shift, key_alt;
+    bool key_shift, key_alt, key_ctrl;
     bool key_page_up, key_page_down;
     bool toggle_mode;
     bool key_enter;
     bool key_slash;
     bool key_backspace;
+    bool key_delete;
+    bool key_home, key_end;
+    bool key_i;
+    bool key_ctrl_s, key_ctrl_z, key_ctrl_y, key_ctrl_a, key_ctrl_c, key_ctrl_x, key_ctrl_v;
     bool key_escape;
     bool key_space;
     bool key_l;

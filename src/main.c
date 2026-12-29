@@ -1,5 +1,6 @@
 #include "core/td3_math.h"
 #include "core/td3_mem.h"
+#include "doc/td3_editor.h"
 #include "doc/td3_layout.h"
 #include "doc/td3_parse.h"
 #include "gfx/td3_vulkan.h"
@@ -417,6 +418,76 @@ static void path_dirname(const char *path, char *out, size_t out_cap) {
     out[len] = '\0';
 }
 
+static void cloud_doc_cache_invalidate(cloud_doc_slot *slots, size_t count, int64_t doc_idx) {
+    if (!slots || doc_idx < 0) return;
+    for (size_t i = 0; i < count; ++i) {
+        if (slots[i].doc_idx == doc_idx) {
+            slots[i].doc_idx = -1;
+            slots[i].layout = NULL;
+            slots[i].doc = NULL;
+            break;
+        }
+    }
+}
+
+static bool editor_save_and_invalidate(
+    td3_editor *ed,
+    cloud_doc_slot *doc_cache,
+    size_t cache_slots,
+    double now,
+    double *out_flash_until
+) {
+    if (!ed || !ed->loaded || !ed->dirty) return false;
+    if (!td3_editor_save_atomic(ed)) {
+        fprintf(stderr, "td3: failed to save %s\n", ed->path);
+        return false;
+    }
+    if (doc_cache && ed->doc_idx >= 0) {
+        cloud_doc_cache_invalidate(doc_cache, cache_slots, ed->doc_idx);
+    }
+    if (out_flash_until) *out_flash_until = now + 2.0;
+    return true;
+}
+
+static void editor_ensure_doc_loaded(
+    td3_editor *ed,
+    const td3_corpus *corpus,
+    int64_t doc_idx,
+    const char *single_path,
+    const char *single_buf,
+    cloud_doc_slot *doc_cache,
+    size_t cache_slots,
+    double now,
+    double *out_flash_until
+) {
+    if (!ed) return;
+    if (corpus) {
+        if (doc_idx < 0 || (size_t)doc_idx >= corpus->doc_count) return;
+        if (ed->loaded && ed->doc_idx == doc_idx) return;
+        if (ed->loaded && ed->dirty) {
+            editor_save_and_invalidate(ed, doc_cache, cache_slots, now, out_flash_until);
+        }
+        size_t flen = 0;
+        char *buf = read_file_readonly(corpus->docs[doc_idx].path, &flen);
+        if (buf) {
+            td3_editor_load(ed, corpus->docs[doc_idx].path, doc_idx, buf, flen);
+            td3_free(buf);
+        }
+    } else if (single_path && single_path[0]) {
+        if (ed->loaded && ed->doc_idx == 0) return;
+        if (single_buf) {
+            td3_editor_load(ed, single_path, 0, single_buf, strlen(single_buf));
+        } else {
+            size_t flen = 0;
+            char *buf = read_file_readonly(single_path, &flen);
+            if (buf) {
+                td3_editor_load(ed, single_path, 0, buf, flen);
+                td3_free(buf);
+            }
+        }
+    }
+}
+
 static td3_box *cloud_doc_cache_get(
     cloud_doc_slot *slots,
     size_t count,
@@ -756,6 +827,43 @@ int main(int argc, char **argv) {
             }
             has_layout = false;
         }
+
+        size_t anchor_layout_count = 0;
+        for (size_t i = 0; i < corpus->node_count; ++i) {
+            if (matched && matched[i]) {
+                td3_vec3 p = corpus->nodes[i].pos3d;
+                if (fabsf(p.x) + fabsf(p.y) + fabsf(p.z) > 1e-4f) {
+                    anchor_layout_count++;
+                }
+            }
+        }
+        size_t miss_count = corpus->node_count - hit_count;
+        if (!opts.relayout && !has_layout && matched &&
+            anchor_layout_count >= 16u && miss_count > 0 &&
+            miss_count * 100u <= corpus->node_count * 15u) {
+            td3_vec3 *pos = (td3_vec3 *)td3_alloc(corpus->node_count * sizeof(td3_vec3));
+            uint32_t *cls = (uint32_t *)td3_alloc(corpus->node_count * sizeof(uint32_t));
+            for (size_t i = 0; i < corpus->node_count; ++i) {
+                pos[i] = corpus->nodes[i].pos3d;
+                cls[i] = corpus->nodes[i].cluster_id;
+            }
+            size_t placed = td3_umap_place_incremental(
+                corpus->embeddings, corpus->node_count, corpus->embed_dim,
+                matched, 15u, pos, cls
+            );
+            for (size_t i = 0; i < corpus->node_count; ++i) {
+                corpus->nodes[i].pos3d = pos[i];
+                corpus->nodes[i].cluster_id = cls[i];
+            }
+            td3_free(cls);
+            td3_free(pos);
+            fprintf(stderr, "td3: differentially placed %zu/%zu updated chunks (anchors preserved)\n",
+                    placed, miss_count);
+            if (td3_cache_save(cache_path, corpus)) {
+                fprintf(stderr, "td3: saved cache to %s\n", cache_path);
+            }
+            has_layout = true;
+        }
         td3_free(matched);
 
         if (!has_layout || opts.relayout) {
@@ -970,6 +1078,24 @@ int main(int argc, char **argv) {
     bool *search_mask = corpus ? (bool *)td3_calloc(corpus->node_count, sizeof(bool)) : NULL;
     bool *search_doc_mask = corpus ? (bool *)td3_calloc(corpus->doc_count, sizeof(bool)) : NULL;
 
+    td3_editor editor;
+    td3_editor_init(&editor);
+    bool edit_mode = false;
+    td3_arena edit_arena;
+    td3_arena_init(&edit_arena, 128u * 1024u);
+    td3_doc *edit_doc = NULL;
+    td3_box *edit_layout = NULL;
+    uint64_t edit_layout_rev = UINT64_MAX;
+    size_t edit_layout_cursor = SIZE_MAX;
+    size_t edit_layout_anchor = SIZE_MAX;
+    bool edit_layout_active = false;
+    char edit_layout_preedit[128] = {0};
+    td3_live_edit_state edit_live_state = {0};
+    double save_flash_until = 0.0;
+    bool edit_scroll_to_cursor = false;
+    int32_t ime_cx_log = 16;
+    int32_t ime_cy_log = 10;
+
     uint64_t frame_num = 0;
     double last_t = now_sec();
     double fps_t = last_t;
@@ -1045,7 +1171,46 @@ int main(int argc, char **argv) {
         td3_wl_consume_input(wl, &in);
         bool over_left = (split_x > 0 && in.pointer_fb_x < (float)split_x);
 
-        if (search_active) {
+        if (edit_mode) {
+            if (in.key_escape) {
+                edit_mode = false;
+            } else {
+                size_t prev_cur = editor.cursor;
+                uint64_t prev_rev = editor.revision;
+                if (in.key_ctrl_s) {
+                    editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
+                }
+                if (in.key_ctrl_z) td3_editor_undo(&editor);
+                if (in.key_ctrl_y) td3_editor_redo(&editor);
+                if (in.key_ctrl_a) td3_editor_select_all(&editor);
+                if (in.key_ctrl_c) td3_editor_copy(&editor);
+                if (in.key_ctrl_x) td3_editor_cut(&editor);
+                if (in.key_ctrl_v) td3_editor_paste(&editor);
+                if (in.arrow_left_press) td3_editor_move_left(&editor, in.key_shift);
+                if (in.arrow_right_press) td3_editor_move_right(&editor, in.key_shift);
+                if (in.arrow_up_press) td3_editor_move_up(&editor, in.key_shift);
+                if (in.arrow_down_press) td3_editor_move_down(&editor, in.key_shift);
+                if (in.key_home) td3_editor_move_home(&editor, in.key_shift);
+                if (in.key_end) td3_editor_move_end(&editor, in.key_shift);
+                if (in.key_backspace) td3_editor_backspace(&editor);
+                if (in.key_delete) td3_editor_delete(&editor);
+                if (in.key_enter) td3_editor_insert(&editor, "\n", 1u);
+                if (in.toggle_mode) td3_editor_insert(&editor, "  ", 2u);
+                if (in.text_len > 0) td3_editor_insert(&editor, in.text_buf, in.text_len);
+                if (editor.cursor != prev_cur || editor.revision != prev_rev) {
+                    edit_scroll_to_cursor = true;
+                }
+            }
+            if (corpus) {
+                if (!over_left && in.scroll_dy != 0.0f) card_scroll_y += in.scroll_dy * 48.0f;
+                if (in.key_page_down) card_scroll_y += 620.0f * dt;
+                if (in.key_page_up) card_scroll_y -= 620.0f * dt;
+                if (card_scroll_y < 0.0f) card_scroll_y = 0.0f;
+            } else {
+                left_scroll_y += in.scroll_dy * 32.0f;
+                if (left_scroll_y < 0.0f) left_scroll_y = 0.0f;
+            }
+        } else if (search_active) {
             if (in.key_escape) {
                 search_active = false;
             } else if (in.key_backspace) {
@@ -1247,6 +1412,19 @@ int main(int argc, char **argv) {
                 if (best_node >= 0) {
                     selected_node = best_node;
                 }
+            }
+            if (in.key_i && ((corpus && locked_mode && focus_center_node >= 0 && (size_t)focus_center_node < corpus->node_count) ||
+                             (!corpus && opts.file_path))) {
+                int64_t di = corpus ? (int64_t)corpus->nodes[focus_center_node].doc_idx : 0;
+                editor_ensure_doc_loaded(&editor, corpus, di, opts.file_path, single_buf,
+                                         doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
+                if (editor.loaded) {
+                    edit_mode = true;
+                    edit_scroll_to_cursor = true;
+                }
+            }
+            if (in.key_ctrl_s && editor.loaded && editor.dirty) {
+                editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
             }
             if (in.key_slash && corpus) {
                 search_active = true;
@@ -1613,8 +1791,14 @@ int main(int argc, char **argv) {
             if (target_move <= 0.0f && move_blend < 0.005f) move_blend = 0.0f;
         }
 
-        int32_t ti_cx_log = 16 + (int32_t)(8u + search_len) * 9;
-        td3_wl_set_text_input(wl, search_active, ti_cx_log, 10, 2, 22);
+        if (search_active) {
+            int32_t ti_cx_log = 16 + (int32_t)(8u + search_len) * 9;
+            td3_wl_set_text_input(wl, true, ti_cx_log, 10, 2, 22);
+        } else if (edit_mode) {
+            td3_wl_set_text_input(wl, true, ime_cx_log, ime_cy_log, 2, 22);
+        } else {
+            td3_wl_set_text_input(wl, false, 16, 10, 2, 22);
+        }
 
         td3_mat4 view_proj = corpus
             ? td3_mat4_mul(td3_fly_camera_proj(&fly_cam, right_aspect), td3_fly_camera_view(&fly_cam))
@@ -1643,6 +1827,10 @@ int main(int argc, char **argv) {
                             if (target && strncmp(target, "http://", 7) != 0 && strncmp(target, "https://", 8) != 0) {
                                 int64_t tdoc = td3_corpus_resolve_wikilink(corpus, target);
                                 if (tdoc >= 0 && (size_t)tdoc < corpus->doc_count) {
+                                    if (editor.loaded && editor.dirty && editor.doc_idx != tdoc) {
+                                        editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
+                                    }
+                                    edit_mode = false;
                                     size_t tnode = corpus->docs[tdoc].first_chunk;
                                     if (focus_center_node >= 0 && nav_hist_count < 64u) {
                                         nav_history[nav_hist_count++] = (size_t)focus_center_node;
@@ -1674,6 +1862,19 @@ int main(int argc, char **argv) {
                                     float vdist = locked_mode ? 2.65f : 3.5f;
                                     auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, vdist));
                                     autopilot = true;
+                                    consumed_link = true;
+                                }
+                            } else if (locked_mode && focus_center_node >= 0 && (size_t)focus_center_node < corpus->node_count) {
+                                int64_t di = (int64_t)corpus->nodes[focus_center_node].doc_idx;
+                                editor_ensure_doc_loaded(&editor, corpus, di, opts.file_path, single_buf,
+                                                         doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
+                                if (editor.loaded) {
+                                    size_t hit_byte = td3_layout_hit_test_byte(
+                                        active_card_layout, editor.text, editor.len,
+                                        lx, ly + active_card_scroll_y);
+                                    td3_editor_set_cursor(&editor, hit_byte, edit_mode && in.key_shift);
+                                    edit_mode = true;
+                                    edit_scroll_to_cursor = true;
                                     consumed_link = true;
                                 }
                             }
@@ -2036,7 +2237,51 @@ int main(int argc, char **argv) {
                         &fonts, corpus, true, &did_sel
                     );
                     if (did_sel) loads_this_frame++;
+                    bool center_is_editing = (editor.loaded && editor.doc_idx == center_doc_idx && (edit_mode || editor.dirty));
+                    if (center_is_editing) {
+                        bool pre_changed = (strlen(edit_layout_preedit) != in.preedit_len ||
+                                            (in.preedit_len > 0 && memcmp(edit_layout_preedit, in.preedit_buf, in.preedit_len) != 0));
+                        if (!edit_layout || edit_layout_rev != editor.revision ||
+                            edit_layout_cursor != editor.cursor || edit_layout_anchor != editor.anchor ||
+                            edit_layout_active != edit_mode || pre_changed) {
+                            td3_arena_reset(&edit_arena);
+                            edit_doc = td3_parse_document(editor.text, editor.len, &edit_arena);
+                            td3_corpus_apply_autolinks(corpus, center_doc_idx, edit_doc, &edit_arena);
+                            char ed_dir[1024];
+                            path_dirname(corpus->docs[center_doc_idx].path, ed_dir, sizeof(ed_dir));
+                            size_t sel_s = 0, sel_e = 0;
+                            td3_editor_selection_range(&editor, &sel_s, &sel_e);
+                            edit_live_state = (td3_live_edit_state){
+                                .active = edit_mode,
+                                .cursor = editor.cursor,
+                                .sel_start = sel_s,
+                                .sel_end = sel_e,
+                                .preedit = in.preedit_buf,
+                                .preedit_len = in.preedit_len,
+                            };
+                            edit_layout = td3_layout_document_live(edit_doc, &fonts, 660.0f, ed_dir,
+                                                                   corpus->root_dir, &edit_live_state, &edit_arena);
+                            edit_layout_rev = editor.revision;
+                            edit_layout_cursor = editor.cursor;
+                            edit_layout_anchor = editor.anchor;
+                            edit_layout_active = edit_mode;
+                            memcpy(edit_layout_preedit, in.preedit_buf, in.preedit_len);
+                            edit_layout_preedit[in.preedit_len] = '\0';
+                        }
+                        if (edit_layout) {
+                            slayout = edit_layout;
+                        }
+                    }
                     if (slayout) {
+                        if (center_is_editing && edit_mode && edit_live_state.out_has_cursor && edit_scroll_to_cursor) {
+                            float clip_y_tmp = 920.0f;
+                            float cy0 = edit_live_state.out_cursor_y;
+                            float cy1 = cy0 + edit_live_state.out_cursor_h;
+                            if (cy0 < card_scroll_y + 40.0f) card_scroll_y = cy0 - 40.0f;
+                            else if (cy1 > card_scroll_y + clip_y_tmp - 60.0f) card_scroll_y = cy1 - (clip_y_tmp - 60.0f);
+                            if (card_scroll_y < 0.0f) card_scroll_y = 0.0f;
+                            edit_scroll_to_cursor = false;
+                        }
                         is_card_node[center_idx] = true;
                         card_shown_sel = true;
                         td3_vec3 target_pos = sp;
@@ -2114,11 +2359,30 @@ int main(int argc, char **argv) {
                         td3_vec3 b1 = td3_vec3_add(td3_vec3_add(td3_vec3_add(corners[1], boff), td3_vec3_scale(f_right, pad)), td3_vec3_scale(f_up, pad));
                         td3_vec3 b2 = td3_vec3_add(td3_vec3_add(td3_vec3_add(corners[3], boff), td3_vec3_scale(f_right, pad)), td3_vec3_scale(f_down, pad));
                         td3_vec3 b3 = td3_vec3_add(td3_vec3_sub(td3_vec3_add(corners[2], boff), td3_vec3_scale(f_right, pad)), td3_vec3_scale(f_down, pad));
-                        td3_vec4 bcol = locked_mode
-                            ? (td3_vec4){0.35f, 0.90f, 0.72f, 1.0f}
-                            : ((selected_node == center_idx)
-                                ? (td3_vec4){1.0f, 0.82f, 0.25f, 1.0f}
-                                : (td3_vec4){0.42f, 0.72f, 0.98f, 1.0f});
+                        if (center_is_editing && edit_mode && edit_live_state.out_has_cursor) {
+                            float ly_cur = edit_live_state.out_cursor_y - card_scroll_y + edit_live_state.out_cursor_h;
+                            td3_vec3 cw_pos = td3_vec3_add(
+                                origin,
+                                td3_vec3_add(
+                                    td3_vec3_scale(f_right, edit_live_state.out_cursor_x * dscale),
+                                    td3_vec3_scale(f_down, ly_cur * dscale)
+                                )
+                            );
+                            td3_vec4 cclip = td3_mat4_mul_vec4(view_proj, (td3_vec4){cw_pos.x, cw_pos.y, cw_pos.z, 1.0f});
+                            if (cclip.w > 0.1f) {
+                                float sx = (float)split_x + ((cclip.x / cclip.w) * 0.5f + 0.5f) * (float)right_w;
+                                float sy = ((cclip.y / cclip.w) * 0.5f + 0.5f) * (float)fb_h;
+                                ime_cx_log = (int32_t)lroundf(sx / ui_scale);
+                                ime_cy_log = (int32_t)lroundf(sy / ui_scale);
+                            }
+                        }
+                        td3_vec4 bcol = edit_mode && center_is_editing
+                            ? (td3_vec4){0.42f, 0.74f, 1.0f, 1.0f}
+                            : (locked_mode
+                                ? (td3_vec4){0.35f, 0.90f, 0.72f, 1.0f}
+                                : ((selected_node == center_idx)
+                                    ? (td3_vec4){1.0f, 0.82f, 0.25f, 1.0f}
+                                    : (td3_vec4){0.42f, 0.72f, 0.98f, 1.0f}));
                         emit_solid_quad_3d(r3_buf, &r3_count, max_rects, b0, b1, b2, b3, bcol);
                     }
                     memcpy(prev_vis_cards, cur_vis_cards, cur_vis_count * sizeof(card_vis_state));
@@ -2603,10 +2867,21 @@ int main(int argc, char **argv) {
                 const char *sel_title = (selected_node >= 0 && (size_t)selected_node < corpus->node_count)
                     ? corpus->docs[corpus->nodes[selected_node].doc_idx].title
                     : "(none)";
-                if (locked_mode) {
+                if (edit_mode) {
+                    const char *dirty_mark = editor.dirty ? " *" : "";
+                    const char *saved_msg = (now < save_flash_until) ? "  [Saved!]" : "";
                     snprintf(status, sizeof(status),
-                             "td3  |  %.0f FPS  |  %s [Locked]  |  Wheel/W/S/PgUp/PgDn: Scroll  Click [[link]]: Jump  Backspace: Back  Esc: Unlock",
-                             fps_val, sel_title);
+                             "td3  |  %.0f FPS  |  %s%s [Edit]%s  |  Ctrl+S: Save  Ctrl+Z/Y: Undo/Redo  Ctrl+C/X/V: Clipboard  Esc: Done",
+                             fps_val, sel_title, dirty_mark, saved_msg);
+                } else if (locked_mode) {
+                    const char *dirty_mark = (editor.loaded && editor.dirty &&
+                                              focus_center_node >= 0 &&
+                                              (int64_t)corpus->nodes[focus_center_node].doc_idx == editor.doc_idx)
+                        ? " * [Modified - Ctrl+S]" : "";
+                    const char *saved_msg = (now < save_flash_until) ? "  [Saved!]" : "";
+                    snprintf(status, sizeof(status),
+                             "td3  |  %.0f FPS  |  %s [Locked]%s%s  |  i/Click: Edit  Wheel/W/S: Scroll  Backspace: Back  Esc: Unlock",
+                             fps_val, sel_title, dirty_mark, saved_msg);
                 } else if (focus_mode) {
                     snprintf(status, sizeof(status),
                              "td3  |  %.0f FPS  |  %s [Focus]  |  Alt+WASD/Arrows: Select  Enter: Center/Lock  Click [[link]]: Jump  Space/Esc: Exit",
@@ -2703,6 +2978,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (editor.loaded && editor.dirty) {
+        editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now_sec(), NULL);
+    }
+    td3_arena_destroy(&edit_arena);
+    td3_editor_destroy(&editor);
     td3_free(search_doc_mask);
     td3_free(search_mask);
     td3_free(img2d_buf);

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon-compose.h>
@@ -80,8 +81,31 @@ struct td3_wayland {
     double pointer_x;
     double pointer_y;
 
+    int32_t repeat_rate;
+    int32_t repeat_delay_ms;
+    uint32_t repeat_key;
+    double repeat_next_t;
+
     td3_wl_input input;
 };
+
+static double wl_now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void wl_fire_repeat_key(td3_wayland *wl, uint32_t key) {
+    switch (key) {
+        case KEY_BACKSPACE: wl->input.key_backspace = true; break;
+        case KEY_DELETE:    wl->input.key_delete = true; break;
+        case KEY_UP:        wl->input.arrow_up_press = true; break;
+        case KEY_DOWN:      wl->input.arrow_down_press = true; break;
+        case KEY_LEFT:      wl->input.arrow_left_press = true; break;
+        case KEY_RIGHT:     wl->input.arrow_right_press = true; break;
+        default: break;
+    }
+}
 
 static void update_fb_size(td3_wayland *wl) {
     uint32_t new_w = (wl->width * wl->scale_120 + 60u) / 120u;
@@ -298,8 +322,9 @@ static void kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct
     wl->input.arrow_up = wl->input.arrow_down = wl->input.arrow_left = wl->input.arrow_right = false;
     wl->input.key_q = wl->input.key_e = wl->input.key_r = wl->input.key_f = false;
     wl->input.key_z = wl->input.key_x = wl->input.key_c = false;
-    wl->input.key_shift = wl->input.key_alt = false;
+    wl->input.key_shift = wl->input.key_alt = wl->input.key_ctrl = false;
     wl->input.key_page_up = wl->input.key_page_down = false;
+    wl->repeat_key = 0;
     if (wl->xkb_compose_state) {
         xkb_compose_state_reset(wl->xkb_compose_state);
     }
@@ -402,6 +427,15 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         case XKB_KEY_BackSpace:
             if (pressed) wl->input.key_backspace = true;
             break;
+        case XKB_KEY_Delete:
+            if (pressed) wl->input.key_delete = true;
+            break;
+        case XKB_KEY_Home:
+            if (pressed) wl->input.key_home = true;
+            break;
+        case XKB_KEY_End:
+            if (pressed) wl->input.key_end = true;
+            break;
         case XKB_KEY_slash:
             if (pressed) wl->input.key_slash = true;
             break;
@@ -413,6 +447,10 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         case XKB_KEY_Alt_R:
             wl->input.key_alt = pressed;
             break;
+        case XKB_KEY_Control_L:
+        case XKB_KEY_Control_R:
+            wl->input.key_ctrl = pressed;
+            break;
         case XKB_KEY_Page_Up:
             wl->input.key_page_up = pressed;
             break;
@@ -422,7 +460,34 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         default:
             break;
     }
-    if (pressed) {
+    if (pressed && wl->input.key_ctrl) {
+        switch (sym) {
+            case XKB_KEY_s: case XKB_KEY_S: wl->input.key_ctrl_s = true; break;
+            case XKB_KEY_z: case XKB_KEY_Z:
+                if (wl->input.key_shift) wl->input.key_ctrl_y = true;
+                else wl->input.key_ctrl_z = true;
+                break;
+            case XKB_KEY_y: case XKB_KEY_Y: wl->input.key_ctrl_y = true; break;
+            case XKB_KEY_a: case XKB_KEY_A: wl->input.key_ctrl_a = true; break;
+            case XKB_KEY_c: case XKB_KEY_C: wl->input.key_ctrl_c = true; break;
+            case XKB_KEY_x: case XKB_KEY_X: wl->input.key_ctrl_x = true; break;
+            case XKB_KEY_v: case XKB_KEY_V: wl->input.key_ctrl_v = true; break;
+            default: break;
+        }
+    } else if (pressed && !wl->input.key_alt && sym == XKB_KEY_i) {
+        wl->input.key_i = true;
+    }
+    if (key == KEY_BACKSPACE || key == KEY_DELETE ||
+        key == KEY_UP || key == KEY_DOWN || key == KEY_LEFT || key == KEY_RIGHT) {
+        if (pressed) {
+            wl->repeat_key = key;
+            double delay = (wl->repeat_delay_ms > 0 ? (double)wl->repeat_delay_ms : 400.0) * 0.001;
+            wl->repeat_next_t = wl_now_sec() + delay;
+        } else if (wl->repeat_key == key) {
+            wl->repeat_key = 0;
+        }
+    }
+    if (pressed && !wl->input.key_ctrl) {
         bool emit_raw = true;
         if (wl->xkb_compose_state) {
             xkb_compose_state_feed(wl->xkb_compose_state, sym);
@@ -463,7 +528,11 @@ static void kb_modifiers(
         xkb_state_update_mask(wl->xkb_state, dep, lat, lock, 0, 0, group);
     }
 }
-static void kb_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {}
+static void kb_repeat_info(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {
+    td3_wayland *wl = (td3_wayland *)data;
+    wl->repeat_rate = rate;
+    wl->repeat_delay_ms = delay;
+}
 
 static const struct wl_keyboard_listener g_kb_listener = {
     .keymap = kb_keymap,
@@ -641,6 +710,8 @@ td3_wayland *td3_wl_create(const char *title, uint32_t width, uint32_t height) {
     wl->scale_120 = 120u;
     wl->fb_width = width;
     wl->fb_height = height;
+    wl->repeat_rate = 25;
+    wl->repeat_delay_ms = 400;
 
     wl->xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     if (!wl->xkb_ctx) {
@@ -764,6 +835,14 @@ bool td3_wl_poll_events(td3_wayland *wl) {
     if (wl_display_dispatch_pending(wl->display) < 0) {
         return false;
     }
+    if (wl->repeat_key != 0 && wl->repeat_rate > 0) {
+        double now = wl_now_sec();
+        if (now >= wl->repeat_next_t) {
+            wl_fire_repeat_key(wl, wl->repeat_key);
+            double interval = 1.0 / (double)wl->repeat_rate;
+            wl->repeat_next_t = now + interval;
+        }
+    }
     return !wl->closed;
 }
 
@@ -810,6 +889,11 @@ void td3_wl_consume_input(td3_wayland *wl, td3_wl_input *out_input) {
     wl->input.key_enter = false;
     wl->input.key_slash = false;
     wl->input.key_backspace = false;
+    wl->input.key_delete = false;
+    wl->input.key_home = wl->input.key_end = false;
+    wl->input.key_i = false;
+    wl->input.key_ctrl_s = wl->input.key_ctrl_z = wl->input.key_ctrl_y = false;
+    wl->input.key_ctrl_a = wl->input.key_ctrl_c = wl->input.key_ctrl_x = wl->input.key_ctrl_v = false;
     wl->input.key_escape = false;
     wl->input.key_space = false;
     wl->input.key_l = false;

@@ -278,6 +278,66 @@ int main(void) {
         TD3_ASSERT_EQ(line_count, 1);
     }
 
+    /* Line-level Live Preview: 3-line paragraph with cursor on line 2 splits into 3+ boxes */
+    const char *live_md = "Line one **bold**\nLine two\nLine three\n";
+    td3_doc *live_doc = td3_parse_document(live_md, strlen(live_md), &arena);
+    td3_live_edit_state live_st = {
+        .active = true,
+        .cursor = strlen("Line one **bold**\nLine "),
+    };
+    td3_box *live_root = td3_layout_document_live(live_doc, &fonts, 500.0f, NULL, NULL, &live_st, &arena);
+    TD3_ASSERT(live_root != NULL);
+    TD3_ASSERT(live_st.out_has_cursor);
+    int live_children = 0;
+    for (const td3_box *c = live_root->first_child; c; c = c->next) live_children++;
+    TD3_ASSERT(live_children >= 3);
+
+    /* Cursor immediately after heading's trailing newline keeps heading rendered */
+    const char *hd_nl = "# Title\n";
+    td3_doc *hd_doc = td3_parse_document(hd_nl, strlen(hd_nl), &arena);
+    td3_live_edit_state hd_st = {
+        .active = true,
+        .cursor = strlen(hd_nl),
+    };
+    td3_box *hd_root = td3_layout_document_live(hd_doc, &fonts, 500.0f, NULL, NULL, &hd_st, &arena);
+    TD3_ASSERT(hd_root != NULL && hd_st.out_has_cursor);
+    int hd_children = 0;
+    for (const td3_box *c = hd_root->first_child; c; c = c->next) hd_children++;
+    TD3_ASSERT(hd_children >= 2);
+
+    /* Blank line between two paragraphs keeps consistent height whether cursor is on it or not */
+    const char *gap_md = "Para A\n\nPara B\n";
+    td3_doc *gap_doc = td3_parse_document(gap_md, strlen(gap_md), &arena);
+    td3_live_edit_state gs_on = { .active = true, .cursor = strlen("Para A\n") };
+    td3_box *gr_on = td3_layout_document_live(gap_doc, &fonts, 500.0f, NULL, NULL, &gs_on, &arena);
+    td3_live_edit_state gs_off = { .active = true, .cursor = strlen("Para A\n\n") };
+    td3_box *gr_off = td3_layout_document_live(gap_doc, &fonts, 500.0f, NULL, NULL, &gs_off, &arena);
+    TD3_ASSERT(gr_on != NULL && gr_off != NULL);
+    TD3_ASSERT(gs_on.out_has_cursor && gs_off.out_has_cursor);
+    /* Within serif/mono line-height delta: no extra blank line box is inserted */
+    TD3_ASSERT(fabsf(gr_on->height - gr_off->height) < 8.0f);
+
+    /* Cursor inside table renders table as a single atomic raw block */
+    const char *lt_md = "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
+    td3_doc *lt_doc = td3_parse_document(lt_md, strlen(lt_md), &arena);
+    td3_live_edit_state lt_st = { .active = true, .cursor = 2u };
+    td3_box *lt_root = td3_layout_document_live(lt_doc, &fonts, 500.0f, NULL, NULL, &lt_st, &arena);
+    TD3_ASSERT(lt_root != NULL && lt_st.out_has_cursor);
+    int lt_children = 0;
+    for (const td3_box *c = lt_root->first_child; c; c = c->next) lt_children++;
+    TD3_ASSERT_EQ(lt_children, 1);
+
+    /* Click-to-cursor on raw edit block maps accurately and clamps past end-of-line */
+    const char *raw_md = "Hello world\n";
+    td3_doc *raw_doc = td3_parse_document(raw_md, strlen(raw_md), &arena);
+    td3_live_edit_state raw_st = { .active = true, .cursor = 0u };
+    td3_box *raw_root = td3_layout_document_live(raw_doc, &fonts, 500.0f, NULL, NULL, &raw_st, &arena);
+    TD3_ASSERT(raw_root != NULL && raw_st.out_has_cursor);
+    size_t mid_b = td3_layout_hit_test_byte(raw_root, raw_md, strlen(raw_md), 74.0f, 10.0f);
+    TD3_ASSERT(mid_b >= 3u && mid_b <= 9u);
+    size_t end_b = td3_layout_hit_test_byte(raw_root, raw_md, strlen(raw_md), 400.0f, 10.0f);
+    TD3_ASSERT_EQ(end_b, strlen("Hello world"));
+
     float root_h = root->height;
 
     td3_free(text);

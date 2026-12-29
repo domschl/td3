@@ -1022,6 +1022,18 @@ static td3_block *parse_blocks(const char *src, size_t len, uint32_t base_off, t
                 (sllen >= 2u && sline[0] == '$' && sline[1] == '$')) {
                 break;
             }
+            if (memchr(sline, '|', sllen) != NULL) {
+                size_t nr = next_line(src, len, sle);
+                if (nr < len) {
+                    size_t nre = find_line_end(src, len, nr);
+                    size_t nrc = strip_cr(src, nr, nre);
+                    td3_align *dummy_aligns = NULL;
+                    size_t dummy_cols = 0;
+                    if (is_table_delim_line(src + nr, nrc - nr, &dummy_aligns, &dummy_cols, arena)) {
+                        break;
+                    }
+                }
+            }
             if (p_len + 1u + sllen > p_cap) {
                 size_t ncap = (p_len + 1u + sllen) * 2u;
                 char *nb = (char *)td3_arena_alloc(arena, ncap, 1u);

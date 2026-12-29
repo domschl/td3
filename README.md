@@ -7,7 +7,8 @@ A minimal-dependency C11 native Linux **Wayland + Vulkan** viewer for GitHub Fla
 - **Phase 0 (Done):** Native Wayland + Vulkan shell, FreeType / HarfBuzz / fontconfig glyph atlas, allocator/arena guards, CTest suite.
 - **Phase 1 (Done):** Custom GFM + LaTeX parser (no HTML rendering), unified `VBOX` / `HBOX` / `GRID` box-model layout, 2D/3D single-document viewer.
 - **Phase 2 (Done):** Read-only corpus indexer, `llama-server` embeddings client (with `--mock-embed` offline mode), binary cache in `~/.cache/td3/`, UMAP 3D cloud, concave Focus Dome + Locked 3D reader, wikilink jumping, local PNG/JPEG images, multi-script serif typography, semantic/title search, and 6-DoF fly camera.
-- **Phase 3 (Planned):** Obsidian-style Live-Preview editor with incremental re-embedding and local layout relaxation.
+- **Phase 3a (Done):** In-3D Live-Preview Markdown editor (raw Markdown editing on the active block with caret, selection, undo/redo, Wayland IME preedit, clipboard, click-to-cursor, and atomic `Ctrl+S` save).
+- **Phase 3b/3c (Planned):** New document/folder creation (with optional YAML frontmatter template) and background incremental re-embedding / cloud update on save.
 
 ## Dependencies
 
@@ -60,6 +61,7 @@ Camera control keys use physical keycodes (layout-independent across QWERTY/QWER
 | `Space` | Toggle Focus Dome mode (centers main doc with neighbor sphere) |
 | `Alt` + `WASD` / Arrows | Select document on the concave Focus sphere |
 | `Enter` | Center selected doc / lock onto center doc for 3D scrolling |
+| `i` or click text (Locked mode) | Enter Live-Preview edit mode at cursor (`Ctrl+S` save, `Ctrl+Z`/`Y` undo/redo, `Ctrl+C`/`X`/`V` clipboard, `Esc` exit edit) |
 | Double-click | Focus and lock onto document for 3D reading |
 | Click `[[wikilink]]` | Jump to linked document |
 | `Backspace` | Return to previous document (wikilink history) |

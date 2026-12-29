@@ -403,3 +403,118 @@ void td3_umap_relax_node(
     td3_free(nsim);
     td3_free(nidx);
 }
+
+static uint32_t umap_hash_u32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+size_t td3_umap_place_incremental(
+    const float *embeddings,
+    size_t n,
+    uint32_t dim,
+    const bool *anchor_mask,
+    size_t k_neighbors,
+    td3_vec3 *io_pos3d,
+    uint32_t *io_cluster_ids
+) {
+    if (!embeddings || !anchor_mask || !io_pos3d || !io_cluster_ids || n == 0 || dim == 0) {
+        return 0;
+    }
+    size_t k = k_neighbors > 0 ? k_neighbors : 15u;
+    if (k > 32u) k = 32u;
+
+    size_t placed = 0;
+    const float a = TD3_UMAP_A;
+    const float b = TD3_UMAP_B;
+
+    for (size_t u = 0; u < n; ++u) {
+        if (anchor_mask[u]) continue;
+        const float *qu = embeddings + u * (size_t)dim;
+
+        size_t nb_idx[32];
+        float nb_sim[32];
+        size_t got = 0;
+
+        for (size_t j = 0; j < n; ++j) {
+            if (!anchor_mask[j]) continue;
+            float sim = dot_vec(qu, embeddings + j * (size_t)dim, dim);
+            if (got < k) {
+                size_t p = got++;
+                while (p > 0 && nb_sim[p - 1u] < sim) {
+                    nb_sim[p] = nb_sim[p - 1u];
+                    nb_idx[p] = nb_idx[p - 1u];
+                    p--;
+                }
+                nb_sim[p] = sim;
+                nb_idx[p] = j;
+            } else if (sim > nb_sim[k - 1u]) {
+                size_t p = k - 1u;
+                while (p > 0 && nb_sim[p - 1u] < sim) {
+                    nb_sim[p] = nb_sim[p - 1u];
+                    nb_idx[p] = nb_idx[p - 1u];
+                    p--;
+                }
+                nb_sim[p] = sim;
+                nb_idx[p] = j;
+            }
+        }
+        if (got == 0) continue;
+
+        td3_vec3 centroid = {0.0f, 0.0f, 0.0f};
+        float wsum = 0.0f;
+        float votes[8] = {0};
+        for (size_t r = 0; r < got; ++r) {
+            float w = nb_sim[r] > 0.05f ? nb_sim[r] : 0.05f;
+            w = w * w;
+            centroid = td3_vec3_add(centroid, td3_vec3_scale(io_pos3d[nb_idx[r]], w));
+            votes[io_cluster_ids[nb_idx[r]] & 7u] += w;
+            wsum += w;
+        }
+        if (wsum > 0.0f) {
+            centroid = td3_vec3_scale(centroid, 1.0f / wsum);
+        }
+
+        uint32_t hx = umap_hash_u32((uint32_t)(u * 3u + 1u));
+        uint32_t hy = umap_hash_u32((uint32_t)(u * 3u + 2u));
+        uint32_t hz = umap_hash_u32((uint32_t)(u * 3u + 3u));
+        float jx = ((float)(hx & 0xFFFFu) / 65535.0f - 0.5f) * 0.16f;
+        float jy = ((float)(hy & 0xFFFFu) / 65535.0f - 0.5f) * 0.16f;
+        float jz = ((float)(hz & 0xFFFFu) / 65535.0f - 0.5f) * 0.16f;
+        td3_vec3 pos = {centroid.x + jx, centroid.y + jy, centroid.z + jz};
+
+        /* Local attraction steps on new node alone (anchors remain fixed) */
+        for (size_t s = 0; s < 16u; ++s) {
+            float alpha = 0.18f * (1.0f - (float)s / 16.0f);
+            for (size_t r = 0; r < got; ++r) {
+                td3_vec3 diff = td3_vec3_sub(pos, io_pos3d[nb_idx[r]]);
+                float d2 = td3_vec3_dot(diff, diff);
+                if (d2 < 1e-6f) continue;
+                float g = -2.0f * a * b * powf(d2, b - 1.0f) / (1.0f + a * powf(d2, b));
+                td3_vec3 delta = {
+                    clipf(g * diff.x, -1.5f, 1.5f) * alpha,
+                    clipf(g * diff.y, -1.5f, 1.5f) * alpha,
+                    clipf(g * diff.z, -1.5f, 1.5f) * alpha
+                };
+                pos = td3_vec3_add(pos, delta);
+            }
+        }
+        io_pos3d[u] = pos;
+
+        uint32_t best_c = 0u;
+        float best_v = votes[0];
+        for (uint32_t c = 1u; c < 8u; ++c) {
+            if (votes[c] > best_v) {
+                best_v = votes[c];
+                best_c = c;
+            }
+        }
+        io_cluster_ids[u] = best_c;
+        placed++;
+    }
+    return placed;
+}

@@ -95,12 +95,35 @@ td3_box *td3_layout_math(
     td3_arena *arena
 );
 
+typedef struct td3_live_edit_state {
+    bool active;
+    size_t cursor;
+    size_t sel_start;
+    size_t sel_end;
+    const char *preedit;
+    size_t preedit_len;
+    float out_cursor_x;
+    float out_cursor_y;
+    float out_cursor_h;
+    bool out_has_cursor;
+} td3_live_edit_state;
+
 td3_box *td3_layout_document_ex(
     const td3_doc *doc,
     const td3_font_set *fonts,
     float max_width,
     const char *base_dir,
     const char *root_dir,
+    td3_arena *arena
+);
+
+td3_box *td3_layout_document_live(
+    const td3_doc *doc,
+    const td3_font_set *fonts,
+    float max_width,
+    const char *base_dir,
+    const char *root_dir,
+    td3_live_edit_state *edit,
     td3_arena *arena
 );
 
@@ -213,6 +236,14 @@ const char *td3_layout_hit_test_link(
     const td3_box *root,
     float x,
     float y
+);
+
+size_t td3_layout_hit_test_byte(
+    const td3_box *root,
+    const char *src,
+    size_t src_len,
+    float local_x,
+    float local_y
 );
 
 #endif /* TD3_LAYOUT_H */
