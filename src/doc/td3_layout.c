@@ -1,9 +1,15 @@
 #include "doc/td3_layout.h"
 #include "doc/td3_image.h"
 
+#include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifndef TD3_PI
+#define TD3_PI 3.14159265358979323846f
+#endif
 
 /* Color palette (dark theme document card) */
 static const td3_vec4 COL_TEXT       = {0.90f, 0.92f, 0.95f, 1.0f};
@@ -53,6 +59,151 @@ static td3_box *make_rule(td3_arena *arena, float w, float h, float d, td3_vec4 
     r->depth = d;
     r->color = color;
     return r;
+}
+
+static td3_box *make_stroke(
+    td3_arena *arena,
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    float thickness,
+    td3_vec4 color
+) {
+    td3_box *s = new_box(arena, TD3_BOX_STROKE);
+    s->stroke_x0 = x0;
+    s->stroke_y0 = y0;
+    s->stroke_x1 = x1;
+    s->stroke_y1 = y1;
+    s->stroke_thickness = thickness;
+    s->color = color;
+    return s;
+}
+
+static bool math_symbol_is_italic(const char *s, size_t len) {
+    if (!s || len == 0) return false;
+    if (len == 1u) {
+        return isalpha((unsigned char)s[0]) != 0;
+    }
+    /* Single 2-byte UTF-8 lowercase Greek letters: U+03B1..U+03C9, ϑ (U+03D1), ϕ (U+03D5), ϵ (U+03F5) */
+    if (len == 2u) {
+        unsigned char b0 = (unsigned char)s[0];
+        unsigned char b1 = (unsigned char)s[1];
+        if (b0 == 0xCEu && b1 >= 0xB1u && b1 <= 0xBFu) return true;
+        if (b0 == 0xCFu && ((b1 >= 0x80u && b1 <= 0x89u) || b1 == 0x91u || b1 == 0x95u || b1 == 0xB5u)) return true;
+    }
+    return false;
+}
+
+static td3_font_id math_font_for_symbol(td3_font_id base_fid, bool italic) {
+    if (base_fid == TD3_FONT_MATH_SCRIPT) {
+        return italic ? TD3_FONT_MATH_SCRIPT_ITALIC : TD3_FONT_MATH_SCRIPT;
+    }
+    if (base_fid == TD3_FONT_BODY) {
+        return italic ? TD3_FONT_BODY_ITALIC : TD3_FONT_BODY;
+    }
+    return base_fid;
+}
+
+static td3_box *make_scaled_delim(
+    td3_arena *arena,
+    const char *delim,
+    float height,
+    float depth,
+    td3_vec4 color
+) {
+    float total_h = height + depth;
+    if (total_h < 12.0f) total_h = 12.0f;
+    td3_box *box = new_box(arena, TD3_BOX_HBOX);
+    td3_box *tail = NULL;
+    box->height = height;
+    box->depth = depth;
+
+    float t = 1.65f;
+    if (strcmp(delim, "(") == 0 || strcmp(delim, ")") == 0) {
+        bool is_open = (delim[0] == '(');
+        float w = total_h * 0.16f;
+        if (w < 6.0f) w = 6.0f;
+        if (w > 12.0f) w = 12.0f;
+        const int segs = 10;
+        float px = is_open ? w : 0.0f;
+        float py = 0.0f;
+        for (int i = 1; i <= segs; ++i) {
+            float u = (float)i / (float)segs;
+            float s = sinf(u * TD3_PI);
+            float nx = is_open ? (w - (w - 1.2f) * s) : ((w - 1.2f) * s);
+            float ny = u * total_h;
+            box_add_child(box, &tail, make_stroke(arena, px, py, nx, ny, t, color));
+            px = nx;
+            py = ny;
+        }
+        box->width = w;
+        return box;
+    }
+    if (strcmp(delim, "[") == 0 || strcmp(delim, "]") == 0) {
+        bool is_open = (delim[0] == '[');
+        float w = 7.0f;
+        float sx = is_open ? 1.5f : (w - 1.5f);
+        float ex = is_open ? w : 0.0f;
+        box_add_child(box, &tail, make_stroke(arena, sx, 0.5f, sx, total_h - 0.5f, t, color));
+        box_add_child(box, &tail, make_stroke(arena, sx, 0.8f, ex, 0.8f, t, color));
+        box_add_child(box, &tail, make_stroke(arena, sx, total_h - 0.8f, ex, total_h - 0.8f, t, color));
+        box->width = w;
+        return box;
+    }
+    if (strcmp(delim, "{") == 0 || strcmp(delim, "}") == 0) {
+        bool is_open = (delim[0] == '{');
+        float w = 10.0f;
+        float mid_y = total_h * 0.5f;
+        const int half_segs = 6;
+        /* Upper half: outer edge -> stem -> cusp */
+        float px = is_open ? w : 0.0f;
+        float py = 0.0f;
+        for (int i = 1; i <= half_segs; ++i) {
+            float u = (float)i / (float)half_segs;
+            float nx, ny = u * mid_y;
+            float curve = 0.5f * (1.0f - cosf(u * TD3_PI));
+            if (is_open) nx = (i < half_segs) ? (w * (0.45f + 0.55f * (1.0f - curve))) : 0.8f;
+            else nx = (i < half_segs) ? (w * (0.55f * curve)) : (w - 0.8f);
+            box_add_child(box, &tail, make_stroke(arena, px, py, nx, ny, t, color));
+            px = nx;
+            py = ny;
+        }
+        /* Lower half: cusp -> stem -> outer edge */
+        for (int i = 1; i <= half_segs; ++i) {
+            float u = (float)i / (float)half_segs;
+            float nx, ny = mid_y + u * mid_y;
+            float curve = 0.5f * (1.0f - cosf(u * TD3_PI));
+            if (is_open) nx = (i == 1) ? (w * 0.45f) : (w * (0.45f + 0.55f * curve));
+            else nx = (i == 1) ? (w * 0.55f) : (w * (0.55f * (1.0f - curve)));
+            box_add_child(box, &tail, make_stroke(arena, px, py, nx, ny, t, color));
+            px = nx;
+            py = ny;
+        }
+        box->width = w;
+        return box;
+    }
+    if (strcmp(delim, "||") == 0 || strcmp(delim, "∥") == 0 || strcmp(delim, "\\|") == 0) {
+        box_add_child(box, &tail, make_stroke(arena, 1.5f, 0.5f, 1.5f, total_h - 0.5f, t, color));
+        box_add_child(box, &tail, make_stroke(arena, 5.5f, 0.5f, 5.5f, total_h - 0.5f, t, color));
+        box->width = 7.0f;
+        return box;
+    }
+    if (strcmp(delim, "⟨") == 0 || strcmp(delim, "⟩") == 0 || strcmp(delim, "<") == 0 || strcmp(delim, ">") == 0) {
+        bool is_open = (strcmp(delim, "⟨") == 0 || delim[0] == '<');
+        float w = 8.0f;
+        float mid_y = total_h * 0.5f;
+        float ox = is_open ? w : 0.0f;
+        float ix = is_open ? 1.0f : (w - 1.0f);
+        box_add_child(box, &tail, make_stroke(arena, ox, 0.5f, ix, mid_y, t, color));
+        box_add_child(box, &tail, make_stroke(arena, ix, mid_y, ox, total_h - 0.5f, t, color));
+        box->width = w;
+        return box;
+    }
+    /* Default: single vertical bar | */
+    box_add_child(box, &tail, make_stroke(arena, 1.5f, 0.5f, 1.5f, total_h - 0.5f, 1.8f, color));
+    box->width = 3.0f;
+    return box;
 }
 
 static td3_box *make_glyph_run(
@@ -297,8 +448,11 @@ static td3_box *layout_math_inner(
     float math_axis = fm.ascender * 0.34f;
 
     switch (node->kind) {
-        case TD3_MATH_SYMBOL:
-            return make_glyph_run(arena, fonts, fid, node->text ? node->text : "", node->text_len, color, false, 0, 0);
+        case TD3_MATH_SYMBOL: {
+            const char *sym = node->text ? node->text : "";
+            td3_font_id sfid = math_font_for_symbol(fid, math_symbol_is_italic(sym, node->text_len));
+            return make_glyph_run(arena, fonts, sfid, sym, node->text_len, color, false, 0, 0);
+        }
 
         case TD3_MATH_ROW: {
             td3_box *hb = new_box(arena, TD3_BOX_HBOX);
@@ -320,11 +474,11 @@ static td3_box *layout_math_inner(
         }
 
         case TD3_MATH_FRAC: {
-            td3_font_id sub_fid = display_mode ? fid : TD3_FONT_SCRIPT;
+            td3_font_id sub_fid = display_mode ? fid : TD3_FONT_MATH_SCRIPT;
             td3_box *num = layout_math_inner(node->base, fonts, sub_fid, false, color, arena);
             td3_box *den = layout_math_inner(node->arg2, fonts, sub_fid, false, color, arena);
             float bar_w = (num->width > den->width ? num->width : den->width) + 8.0f;
-            float bar_h = 2.2f;
+            float bar_h = 2.0f;
             td3_box *bar = make_rule(arena, bar_w, bar_h, 0.0f, color);
             td3_box *parts[3] = {num, bar, den};
             td3_box *vb = make_vbox_stack(arena, parts, 3, 3.0f, true);
@@ -337,58 +491,53 @@ static td3_box *layout_math_inner(
         }
 
         case TD3_MATH_SQRT: {
-            td3_box *rad = make_glyph_run(arena, fonts, fid, "√", strlen("√"), color, false, 0, 0);
+            /* Pure vector-drawn radical symbol (no glyph concatenation) */
             td3_box *body = layout_math_inner(node->base, fonts, fid, false, color, arena);
+            float top_pad = 4.0f;
+            float bot_pad = 2.0f;
+            float base_y = body->height + top_pad;
+            float bot_y = base_y + body->depth + bot_pad;
+            float total_h = bot_y;
+            float rad_w = total_h * 0.42f;
+            if (rad_w < 11.0f) rad_w = 11.0f;
+            if (rad_w > 20.0f) rad_w = 20.0f;
 
-            float rad_top_above_base = rad->height * 0.85f;
-            float rad_ink_right = rad->width;
-            if (rad->glyph_count > 0 && rad->glyphs[0].h > 0.0f) {
-                rad_top_above_base = -rad->glyphs[0].y;
-                rad_ink_right = rad->glyphs[0].x + rad->glyphs[0].w;
-            }
-
-            float vinc_h = 2.0f;
-            float vinc_top_above_base = (body->height + 1.0f > rad_top_above_base)
-                ? (body->height + 1.0f)
-                : rad_top_above_base;
-
-            td3_box *hb = new_box(arena, TD3_BOX_HBOX);
+            td3_box *box = new_box(arena, TD3_BOX_HBOX);
             td3_box *tail = NULL;
-            float x = 0.0f;
+            float x0 = 0.0f;
             if (node->arg2) {
-                td3_box *deg = layout_math_inner(node->arg2, fonts, TD3_FONT_SCRIPT, false, color, arena);
-                deg->x = x;
-                deg->y = -rad_top_above_base * 0.55f;
-                x += deg->width - 2.0f;
-                if (x < 0.0f) x = 0.0f;
-                box_add_child(hb, &tail, deg);
+                td3_box *deg = layout_math_inner(node->arg2, fonts, TD3_FONT_MATH_SCRIPT, false, color, arena);
+                deg->x = 0.0f;
+                deg->y = (base_y - total_h * 0.46f) - (deg->height + deg->depth);
+                if (deg->y < 0.0f) deg->y = 0.0f;
+                x0 = deg->width - rad_w * 0.30f;
+                if (x0 < 0.0f) x0 = 0.0f;
+                box_add_child(box, &tail, deg);
             }
 
-            rad->x = x;
-            rad->y = 0.0f;
-            body->x = x + rad_ink_right + 2.0f;
-            body->y = 0.0f;
+            float hook_x0 = x0;
+            float hook_y0 = base_y - total_h * 0.28f;
+            float hook_x1 = x0 + rad_w * 0.24f;
+            float hook_y1 = base_y - total_h * 0.36f;
+            float val_x = x0 + rad_w * 0.56f;
+            float val_y = bot_y - 1.2f;
+            float top_x = x0 + rad_w;
+            float top_y = 1.0f;
+            float end_x = top_x + body->width + 4.0f;
 
-            float join_x = x + rad_ink_right - 1.8f;
-            float vinc_w = (body->x + body->width + 3.0f) - join_x;
-            td3_box *vinc = make_rule(arena, vinc_w, vinc_h, 0.0f, color);
-            vinc->x = join_x;
-            vinc->y = -vinc_top_above_base + vinc_h;
+            box_add_child(box, &tail, make_stroke(arena, hook_x0, hook_y0, hook_x1, hook_y1, 1.45f, color));
+            box_add_child(box, &tail, make_stroke(arena, hook_x1, hook_y1, val_x, val_y, 2.25f, color));
+            box_add_child(box, &tail, make_stroke(arena, val_x, val_y, top_x, top_y, 1.60f, color));
+            box_add_child(box, &tail, make_stroke(arena, top_x, top_y, end_x, top_y, 1.80f, color));
 
-            box_add_child(hb, &tail, rad);
-            box_add_child(hb, &tail, body);
-            box_add_child(hb, &tail, vinc);
+            body->x = top_x + 2.0f;
+            body->y = top_pad;
+            box_add_child(box, &tail, body);
 
-            float delta = vinc_top_above_base - rad_top_above_base;
-            if (delta > 0.5f) {
-                td3_box *riser = make_rule(arena, 1.8f, delta + vinc_h, 0.0f, color);
-                riser->x = join_x;
-                riser->y = -vinc_top_above_base + riser->height;
-                box_add_child(hb, &tail, riser);
-            }
-
-            hbox_finalize_baseline(hb);
-            return hb;
+            box->width = end_x + 1.0f;
+            box->height = base_y;
+            box->depth = bot_y - base_y;
+            return box;
         }
 
         case TD3_MATH_SCRIPT: {
@@ -401,13 +550,13 @@ static td3_box *layout_math_inner(
 
             float sx = base->width + 1.0f;
             if (node->sup) {
-                td3_box *sup = layout_math_inner(node->sup, fonts, TD3_FONT_SCRIPT, false, color, arena);
+                td3_box *sup = layout_math_inner(node->sup, fonts, TD3_FONT_MATH_SCRIPT, false, color, arena);
                 sup->x = sx;
                 sup->y = -(base->height * 0.48f);
                 box_add_child(hb, &tail, sup);
             }
             if (node->sub) {
-                td3_box *sub = layout_math_inner(node->sub, fonts, TD3_FONT_SCRIPT, false, color, arena);
+                td3_box *sub = layout_math_inner(node->sub, fonts, TD3_FONT_MATH_SCRIPT, false, color, arena);
                 sub->x = sx;
                 sub->y = base->depth + fm.ascender * 0.25f;
                 box_add_child(hb, &tail, sub);
@@ -428,12 +577,12 @@ static td3_box *layout_math_inner(
                 td3_box *sup = NULL;
                 td3_box *sub = NULL;
                 if (node->sup) {
-                    sup = layout_math_inner(node->sup, fonts, TD3_FONT_SCRIPT, false, color, arena);
+                    sup = layout_math_inner(node->sup, fonts, TD3_FONT_MATH_SCRIPT, false, color, arena);
                     parts[pcount++] = sup;
                 }
                 parts[pcount++] = op;
                 if (node->sub) {
-                    sub = layout_math_inner(node->sub, fonts, TD3_FONT_SCRIPT, false, color, arena);
+                    sub = layout_math_inner(node->sub, fonts, TD3_FONT_MATH_SCRIPT, false, color, arena);
                     parts[pcount++] = sub;
                 }
                 td3_box *vb = make_vbox_stack(arena, parts, pcount, 2.0f, true);
@@ -454,13 +603,13 @@ static td3_box *layout_math_inner(
             box_add_child(hb, &tail, op);
             float sx = op->width + 1.0f;
             if (node->sup) {
-                td3_box *sup = layout_math_inner(node->sup, fonts, TD3_FONT_SCRIPT, false, color, arena);
+                td3_box *sup = layout_math_inner(node->sup, fonts, TD3_FONT_MATH_SCRIPT, false, color, arena);
                 sup->x = sx;
                 sup->y = -op->height * 0.4f;
                 box_add_child(hb, &tail, sup);
             }
             if (node->sub) {
-                td3_box *sub = layout_math_inner(node->sub, fonts, TD3_FONT_SCRIPT, false, color, arena);
+                td3_box *sub = layout_math_inner(node->sub, fonts, TD3_FONT_MATH_SCRIPT, false, color, arena);
                 sub->x = sx;
                 sub->y = op->depth + fm.ascender * 0.2f;
                 box_add_child(hb, &tail, sub);
@@ -474,17 +623,17 @@ static td3_box *layout_math_inner(
             td3_box *items[3];
             size_t n = 0;
             if (node->open_delim && node->open_delim[0]) {
-                items[n++] = make_glyph_run(arena, fonts, fid, node->open_delim, strlen(node->open_delim), color, false, 0, 0);
+                items[n++] = make_scaled_delim(arena, node->open_delim, body->height, body->depth, color);
             }
             items[n++] = body;
             if (node->close_delim && node->close_delim[0]) {
-                items[n++] = make_glyph_run(arena, fonts, fid, node->close_delim, strlen(node->close_delim), color, false, 0, 0);
+                items[n++] = make_scaled_delim(arena, node->close_delim, body->height, body->depth, color);
             }
-            return make_hbox_row(arena, items, n, 2.0f);
+            return make_hbox_row(arena, items, n, 2.5f);
         }
 
         case TD3_MATH_ACCENT: {
-            td3_box *acc = make_glyph_run(arena, fonts, TD3_FONT_SCRIPT, node->text ? node->text : "", node->text_len, color, false, 0, 0);
+            td3_box *acc = make_glyph_run(arena, fonts, TD3_FONT_MATH_SCRIPT, node->text ? node->text : "", node->text_len, color, false, 0, 0);
             td3_box *body = layout_math_inner(node->base, fonts, fid, false, color, arena);
             td3_box *parts[2] = {acc, body};
             td3_box *vb = make_vbox_stack(arena, parts, 2, -2.0f, true);
@@ -515,13 +664,13 @@ static td3_box *layout_math_inner(
             td3_box *items[3];
             size_t n = 0;
             if (has_open) {
-                items[n++] = make_rule(arena, 2.2f, grid->height, grid->depth, color);
+                items[n++] = make_scaled_delim(arena, node->open_delim, grid->height, grid->depth, color);
             }
             items[n++] = grid;
             if (has_close) {
-                items[n++] = make_rule(arena, 2.2f, grid->height, grid->depth, color);
+                items[n++] = make_scaled_delim(arena, node->close_delim, grid->height, grid->depth, color);
             }
-            return make_hbox_row(arena, items, n, 6.0f);
+            return make_hbox_row(arena, items, n, 5.0f);
         }
     }
     return make_glue(arena, 0.0f, 0.0f, 0.0f);
@@ -1161,12 +1310,20 @@ static td3_vec3 map_pt(const emit_ctx *ctx, float lx, float ly, float z_layer) {
     return td3_vec3_add(p, td3_vec3_scale(ctx->normal, z_layer * 0.004f));
 }
 
-static void emit_quad_rect(const emit_ctx *ctx, float x0, float y0, float x1, float y1, td3_vec4 col, float z_layer) {
+static void emit_quad_poly(
+    const emit_ctx *ctx,
+    float x0, float y0,
+    float x1, float y1,
+    float x2, float y2,
+    float x3, float y3,
+    td3_vec4 col,
+    float z_layer
+) {
     if (*ctx->rect_count + 6 > ctx->max_rects) return;
     td3_vec3 p0 = map_pt(ctx, x0, y0, z_layer);
-    td3_vec3 p1 = map_pt(ctx, x1, y0, z_layer);
-    td3_vec3 p2 = map_pt(ctx, x1, y1, z_layer);
-    td3_vec3 p3 = map_pt(ctx, x0, y1, z_layer);
+    td3_vec3 p1 = map_pt(ctx, x1, y1, z_layer);
+    td3_vec3 p2 = map_pt(ctx, x2, y2, z_layer);
+    td3_vec3 p3 = map_pt(ctx, x3, y3, z_layer);
     size_t i = *ctx->rect_count;
     ctx->rects[i++] = (td3_rect_vert){p0, col};
     ctx->rects[i++] = (td3_rect_vert){p1, col};
@@ -1175,6 +1332,10 @@ static void emit_quad_rect(const emit_ctx *ctx, float x0, float y0, float x1, fl
     ctx->rects[i++] = (td3_rect_vert){p2, col};
     ctx->rects[i++] = (td3_rect_vert){p3, col};
     *ctx->rect_count = i;
+}
+
+static void emit_quad_rect(const emit_ctx *ctx, float x0, float y0, float x1, float y1, td3_vec4 col, float z_layer) {
+    emit_quad_poly(ctx, x0, y0, x1, y0, x1, y1, x0, y1, col, z_layer);
 }
 
 static void emit_box(const emit_ctx *ctx, const td3_box *b, float px, float py, int depth) {
@@ -1237,6 +1398,42 @@ static void emit_box(const emit_ctx *ctx, const td3_box *b, float px, float py, 
                 q->uv0 = (td3_vec2){0.0f, v0};
                 q->uv1 = (td3_vec2){1.0f, v1};
             }
+        }
+        return;
+    }
+
+    if (b->kind == TD3_BOX_STROKE) {
+        float sx0 = px + b->stroke_x0;
+        float sy0 = py + b->stroke_y0 + ctx->y_shift;
+        float sx1 = px + b->stroke_x1;
+        float sy1 = py + b->stroke_y1 + ctx->y_shift;
+        if (ctx->max_local_y > 0.0f) {
+            float vh = ctx->max_local_y - ctx->min_local_y;
+            float min_sy = sy0 < sy1 ? sy0 : sy1;
+            float max_sy = sy0 > sy1 ? sy0 : sy1;
+            if (max_sy < 0.0f || min_sy > vh) return;
+        }
+        float dx = sx1 - sx0;
+        float dy = sy1 - sy0;
+        float len = sqrtf(dx * dx + dy * dy);
+        if (len > 1e-4f) {
+            float half_t = b->stroke_thickness * 0.5f;
+            float ux = dx / len;
+            float uy = dy / len;
+            float nx = -uy * half_t;
+            float ny = ux * half_t;
+            /* Slight endpoint cap extension so connected strokes join seamlessly */
+            float cap = half_t * 0.35f;
+            float ax = sx0 - ux * cap;
+            float ay = sy0 - uy * cap;
+            float bx = sx1 + ux * cap;
+            float by = sy1 + uy * cap;
+            emit_quad_poly(ctx,
+                           ax + nx, ay + ny,
+                           bx + nx, by + ny,
+                           bx - nx, by - ny,
+                           ax - nx, ay - ny,
+                           b->color, 2.0f);
         }
         return;
     }

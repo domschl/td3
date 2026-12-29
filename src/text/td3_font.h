@@ -18,7 +18,9 @@ typedef enum td3_font_id {
     TD3_FONT_HEADING = 3,
     TD3_FONT_MONO = 4,
     TD3_FONT_SCRIPT = 5,
-    TD3_FONT_COUNT = 6
+    TD3_FONT_MATH_SCRIPT = 6,
+    TD3_FONT_MATH_SCRIPT_ITALIC = 7,
+    TD3_FONT_COUNT = 8
 } td3_font_id;
 
 typedef struct td3_font_set {

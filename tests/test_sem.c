@@ -206,9 +206,71 @@ static void test_oversized_block_and_masked_cache(void) {
     rmdir(dir);
 }
 
+static void test_autolinks(void) {
+    char tmpl[] = "/tmp/td3_test_al_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TD3_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    char p1[512], p2[512], p3[512];
+    snprintf(p1, sizeof(p1), "%s/machine.md", dir);
+    write_text_file(p1, "---\ntitle: Machine\n---\n# Machine\n");
+    snprintf(p2, sizeof(p2), "%s/ml.md", dir);
+    write_text_file(p2, "---\ntitle: Machine Learning\n---\n# Machine Learning\n");
+    snprintf(p3, sizeof(p3), "%s/note.md", dir);
+    write_text_file(p3,
+        "---\ntitle: Note\n---\n"
+        "# Machine Learning\n\n"
+        "Compare Machine Learning, Machine, Machinery, machine, Note, and `Machine`.\n");
+
+    td3_corpus *c = td3_corpus_scan(dir, 0, 512u);
+    TD3_ASSERT(c != NULL && c->doc_count == 3);
+    int64_t self_idx = td3_corpus_resolve_wikilink(c, "Note");
+    TD3_ASSERT(self_idx >= 0);
+
+    const char *src =
+        "# Machine Learning\n\n"
+        "Compare Machine Learning, Machine, Machinery, machine, Note, and `Machine`.\n";
+    td3_arena arena;
+    td3_arena_init(&arena, 32u * 1024u);
+    td3_doc *doc = td3_parse_document(src, strlen(src), &arena);
+    td3_corpus_apply_autolinks(c, self_idx, doc, &arena);
+
+    /* Heading must NOT be auto-linked */
+    td3_block *hb = doc->first_block;
+    TD3_ASSERT(hb && hb->kind == TD3_BLK_HEADING);
+    for (td3_inline *inl = hb->inlines; inl; inl = inl->next) {
+        TD3_ASSERT(inl->kind != TD3_INL_WIKILINK);
+    }
+
+    /* Paragraph must auto-link "Machine Learning" (longest) and "Machine", skipping Machinery/machine/Note/code */
+    td3_block *pb = hb->next;
+    TD3_ASSERT(pb && pb->kind == TD3_BLK_PARAGRAPH);
+    int wl_count = 0;
+    bool saw_ml = false, saw_m = false;
+    for (td3_inline *inl = pb->inlines; inl; inl = inl->next) {
+        if (inl->kind == TD3_INL_WIKILINK) {
+            wl_count++;
+            if (inl->target && strcmp(inl->target, "Machine Learning") == 0) saw_ml = true;
+            if (inl->target && strcmp(inl->target, "Machine") == 0) saw_m = true;
+        }
+    }
+    TD3_ASSERT_EQ(wl_count, 2);
+    TD3_ASSERT(saw_ml);
+    TD3_ASSERT(saw_m);
+
+    td3_arena_destroy(&arena);
+    td3_corpus_destroy(c);
+    remove(p1);
+    remove(p2);
+    remove(p3);
+    rmdir(dir);
+}
+
 int main(void) {
     test_corpus_cache_and_knn();
     test_oversized_block_and_masked_cache();
+    test_autolinks();
     test_umap_clusters();
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);

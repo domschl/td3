@@ -17,6 +17,7 @@ typedef enum td3_box_kind {
     TD3_BOX_GLYPH_RUN,
     TD3_BOX_IMAGE,
     TD3_BOX_RULE,
+    TD3_BOX_STROKE,
     TD3_BOX_GLUE
 } td3_box_kind;
 
@@ -58,6 +59,11 @@ struct td3_box {
 
     /* IMAGE */
     const char *image_path;
+
+    /* STROKE (line segment in parent-relative coords, y down) */
+    float stroke_x0, stroke_y0;
+    float stroke_x1, stroke_y1;
+    float stroke_thickness;
 
     /* GRID metadata */
     size_t grid_rows;

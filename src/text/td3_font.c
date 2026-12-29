@@ -690,9 +690,11 @@ bool td3_font_set_init(td3_font_set *set, td3_font_system *sys, uint32_t atlas_s
         "serif:italic",
         "serif:bold",
         "monospace",
-        "sans-serif"
+        "sans-serif",
+        "serif",
+        "serif:italic"
     };
-    const uint32_t sizes[TD3_FONT_COUNT] = {22u, 22u, 22u, 32u, 20u, 15u};
+    const uint32_t sizes[TD3_FONT_COUNT] = {22u, 22u, 22u, 32u, 20u, 15u, 15u, 15u};
 
     for (uint32_t i = 0; i < TD3_FONT_COUNT; ++i) {
         char path[512];

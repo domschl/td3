@@ -25,6 +25,7 @@
 #define TD3_MAX_CLOUD_CARDS      48u
 #define TD3_MAX_MID_CARDS        160u
 #define TD3_MAX_SPHERE_NEIGHBORS 20u
+#define TD3_KNN_SEARCH_POOL      80u
 #define TD3_MAX_FREEFLY_CARDS    6u
 
 typedef struct card_vis_state {
@@ -106,9 +107,11 @@ static void capture_focus_frame(
     td3_vec3 to_t = td3_vec3_sub(target_pos, fly_cam->pos);
     float d = td3_vec3_len(to_t);
     td3_vec3 f = (d > 0.5f) ? td3_vec3_scale(to_t, 1.0f / d) : cam_fwd;
-    td3_vec3 r = td3_vec3_cross(f, cam_up);
+    td3_vec3 world_up = {0.0f, 1.0f, 0.0f};
+    td3_vec3 ref_up = (fabsf(td3_vec3_dot(f, world_up)) > 0.96f) ? cam_up : world_up;
+    td3_vec3 r = td3_vec3_cross(f, ref_up);
     if (td3_vec3_len(r) < 1e-4f) {
-        r = td3_vec3_cross(f, (td3_vec3){0.0f, 1.0f, 0.0f});
+        r = td3_vec3_cross(f, (td3_vec3){1.0f, 0.0f, 0.0f});
     }
     r = td3_vec3_normalize(r);
     td3_vec3 u = td3_vec3_normalize(td3_vec3_cross(r, f));
@@ -444,6 +447,7 @@ static td3_box *cloud_doc_cache_get(
     s->src = buf;
     td3_arena_reset(&s->arena);
     s->doc = td3_parse_document(s->src, flen, &s->arena);
+    td3_corpus_apply_autolinks(corpus, doc_idx, s->doc, &s->arena);
     char doc_dir[1024];
     path_dirname(corpus->docs[doc_idx].path, doc_dir, sizeof(doc_dir));
     s->layout = td3_layout_document_ex(s->doc, fonts, 660.0f, doc_dir, corpus->root_dir, &s->arena);
@@ -1233,13 +1237,23 @@ int main(int argc, char **argv) {
             if (autopilot) {
                 float alerp = 1.0f - expf(-5.5f * dt);
                 fly_cam.pos = td3_vec3_add(fly_cam.pos, td3_vec3_scale(td3_vec3_sub(auto_goal_pos, fly_cam.pos), alerp));
-                td3_vec3 cur_up;
-                td3_fly_camera_basis(&fly_cam, NULL, NULL, &cur_up);
-                td3_vec3 look = td3_vec3_normalize(td3_vec3_sub(auto_look_at, fly_cam.pos));
-                td3_quat target_ori = td3_quat_look_rotation(look, cur_up);
+                td3_quat target_ori;
+                if (focus_mode) {
+                    target_ori = td3_quat_look_rotation(focus_fwd, focus_up);
+                } else {
+                    td3_vec3 cur_up;
+                    td3_fly_camera_basis(&fly_cam, NULL, NULL, &cur_up);
+                    td3_vec3 look = td3_vec3_normalize(td3_vec3_sub(auto_look_at, fly_cam.pos));
+                    target_ori = td3_quat_look_rotation(look, cur_up);
+                }
                 fly_cam.ori = td3_quat_slerp(fly_cam.ori, target_ori, alerp);
                 fly_cam.vel = (td3_vec3){0.0f, 0.0f, 0.0f};
-                if (td3_vec3_len(td3_vec3_sub(auto_goal_pos, fly_cam.pos)) < 0.06f) {
+                float pos_err = td3_vec3_len(td3_vec3_sub(auto_goal_pos, fly_cam.pos));
+                float qdot = fabsf(fly_cam.ori.x * target_ori.x + fly_cam.ori.y * target_ori.y +
+                                   fly_cam.ori.z * target_ori.z + fly_cam.ori.w * target_ori.w);
+                if (pos_err < 0.03f && qdot > 0.9998f) {
+                    fly_cam.pos = auto_goal_pos;
+                    fly_cam.ori = target_ori;
                     autopilot = false;
                 }
             } else {
@@ -1464,14 +1478,14 @@ int main(int argc, char **argv) {
                 int64_t center_idx = (focus_blend > 0.01f && focus_center_node >= 0 && (size_t)focus_center_node < corpus->node_count)
                     ? focus_center_node : selected_node;
                 int64_t center_doc_idx = (int64_t)corpus->nodes[center_idx].doc_idx;
-                size_t nn_idx[TD3_MAX_SPHERE_NEIGHBORS];
-                float nn_sim[TD3_MAX_SPHERE_NEIGHBORS];
+                size_t nn_idx[TD3_KNN_SEARCH_POOL];
+                float nn_sim[TD3_KNN_SEARCH_POOL];
                 size_t got = 0;
                 if (corpus->embeddings) {
                     got = td3_knn_search(
                         corpus->embeddings, corpus->node_count, corpus->embed_dim,
                         corpus->embeddings + (size_t)center_idx * (size_t)corpus->embed_dim,
-                        TD3_MAX_SPHERE_NEIGHBORS, (size_t)center_idx, nn_idx, nn_sim
+                        TD3_KNN_SEARCH_POOL, (size_t)center_idx, nn_idx, nn_sim
                     );
                 }
 
@@ -1511,14 +1525,32 @@ int main(int argc, char **argv) {
                             sph_nb[sph_count++] = (card_candidate){nn_idx[k], di, d, false};
                         }
                     }
-                    for (size_t m = 0; m < mid_count && sph_count < TD3_MAX_SPHERE_NEIGHBORS; ++m) {
-                        if (mid_cands[m].doc_idx == center_doc_idx) continue;
-                        bool dup = false;
-                        for (size_t j = 0; j < sph_count; ++j) {
-                            if (sph_nb[j].doc_idx == mid_cands[m].doc_idx) { dup = true; break; }
-                        }
-                        if (!dup) {
-                            sph_nb[sph_count++] = mid_cands[m];
+                    if (!corpus->embeddings) {
+                        /* Fallback when embeddings are unavailable: sort by distance to focal doc (never camera!) */
+                        for (size_t i = 0; i < corpus->node_count; ++i) {
+                            int64_t di = (int64_t)corpus->nodes[i].doc_idx;
+                            if (di == center_doc_idx) continue;
+                            bool dup = false;
+                            for (size_t j = 0; j < sph_count; ++j) {
+                                if (sph_nb[j].doc_idx == di) { dup = true; break; }
+                            }
+                            if (dup) continue;
+                            float d = td3_vec3_len(td3_vec3_sub(sp, corpus->nodes[i].pos3d));
+                            if (sph_count < TD3_MAX_SPHERE_NEIGHBORS) {
+                                size_t p = sph_count++;
+                                while (p > 0 && sph_nb[p - 1u].dist > d) {
+                                    sph_nb[p] = sph_nb[p - 1u];
+                                    p--;
+                                }
+                                sph_nb[p] = (card_candidate){i, di, d, false};
+                            } else if (d < sph_nb[TD3_MAX_SPHERE_NEIGHBORS - 1u].dist) {
+                                size_t p = TD3_MAX_SPHERE_NEIGHBORS - 1u;
+                                while (p > 0 && sph_nb[p - 1u].dist > d) {
+                                    sph_nb[p] = sph_nb[p - 1u];
+                                    p--;
+                                }
+                                sph_nb[p] = (card_candidate){i, di, d, false};
+                            }
                         }
                     }
 

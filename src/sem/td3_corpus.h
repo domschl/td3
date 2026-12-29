@@ -3,6 +3,7 @@
 
 #include "core/td3_math.h"
 #include "core/td3_mem.h"
+#include "doc/td3_parse.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -70,6 +71,14 @@ void td3_corpus_destroy(td3_corpus *corpus);
 
 bool td3_corpus_alloc_embeddings(td3_corpus *corpus, uint32_t embed_dim);
 int64_t td3_corpus_resolve_wikilink(const td3_corpus *corpus, const char *target);
+
+/* Rewrite plain-text spans matching corpus document titles (longest-to-shortest) into TD3_INL_WIKILINK */
+void td3_corpus_apply_autolinks(
+    const td3_corpus *corpus,
+    int64_t self_doc_idx,
+    td3_doc *doc,
+    td3_arena *arena
+);
 
 /* Read [byte_start, byte_end) strictly read-only; caller frees with td3_free() */
 char *td3_corpus_read_chunk_text(const td3_corpus *corpus, size_t node_idx, size_t *out_len);

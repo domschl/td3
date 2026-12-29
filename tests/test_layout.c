@@ -8,6 +8,15 @@
 #include <stdio.h>
 #include <string.h>
 
+static int count_strokes(const td3_box *b) {
+    if (!b) return 0;
+    int n = (b->kind == TD3_BOX_STROKE) ? 1 : 0;
+    for (const td3_box *c = b->first_child; c; c = c->next) {
+        n += count_strokes(c);
+    }
+    return n;
+}
+
 int main(void) {
     td3_font_system *sys = td3_font_system_create();
     TD3_ASSERT(sys != NULL);
@@ -81,6 +90,32 @@ int main(void) {
         TD3_ASSERT(rects[i].pos.y >= -6.0f);
         TD3_ASSERT(rects[i].pos.y <= m_total_h + 6.0f);
     }
+
+    /* Math serif italic convention: variables & lowercase Greek italic, digits & uppercase Greek upright */
+    const char *it_expr = "x + 2 = \\alpha + \\Gamma";
+    td3_math_node *imn = td3_math_parse(it_expr, strlen(it_expr), &arena);
+    td3_box *imb = td3_layout_math(imn, &fonts, false, (td3_vec4){1.0f, 1.0f, 1.0f, 1.0f}, &arena);
+    TD3_ASSERT(imb != NULL);
+    int italic_hits = 0, upright_hits = 0;
+    for (td3_box *c = imb->first_child; c; c = c->next) {
+        if (c->kind == TD3_BOX_GLYPH_RUN) {
+            if (c->font_id == TD3_FONT_BODY_ITALIC) italic_hits++;
+            if (c->font_id == TD3_FONT_BODY) upright_hits++;
+        }
+    }
+    TD3_ASSERT(italic_hits >= 2);  /* x, alpha */
+    TD3_ASSERT(upright_hits >= 2); /* 2, Gamma, +, = */
+
+    /* Scalable sqrt uses pure vector strokes (no glyph concatenation) */
+    const char *sq_expr = "\\sqrt{\\frac{a}{b}}";
+    td3_math_node *sqn = td3_math_parse(sq_expr, strlen(sq_expr), &arena);
+    td3_box *sqb = td3_layout_math(sqn, &fonts, true, (td3_vec4){1.0f, 1.0f, 1.0f, 1.0f}, &arena);
+    TD3_ASSERT(sqb != NULL);
+    int stroke_count = count_strokes(sqb);
+    TD3_ASSERT(stroke_count >= 4);
+    size_t sq_rc = 0, sq_tc = 0;
+    td3_layout_emit_2d(sqb, 0.0f, 0.0f, rects, max_r, &sq_rc, text, max_t, &sq_tc);
+    TD3_ASSERT(sq_rc >= 24u); /* 4 radical strokes + fraction bar */
 
     size_t rc3 = 0, tc3 = 0;
     td3_layout_emit_3d(root, (td3_vec3){0, 0, 0}, (td3_vec3){1, 0, 0}, (td3_vec3){0, -1, 0},
