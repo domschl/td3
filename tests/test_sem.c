@@ -267,10 +267,153 @@ static void test_autolinks(void) {
     rmdir(dir);
 }
 
+static void test_region_labels(void) {
+    char tmpl[] = "/tmp/td3_test_reg_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TD3_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    char p1[512], p2[512], p3[512], p4[512];
+    snprintf(p1, sizeof(p1), "%s/v1.md", dir);
+    write_text_file(p1, "---\ntitle: Vulkan Shaders Guide\n---\n# Vulkan Pipelines\n");
+    snprintf(p2, sizeof(p2), "%s/v2.md", dir);
+    write_text_file(p2, "---\ntitle: Vulkan Swapchain Setup\n---\n# Vulkan Buffers\n");
+    snprintf(p3, sizeof(p3), "%s/t1.md", dir);
+    write_text_file(p3, "---\ntitle: Tibetan Grammar Overview\n---\n# Tibetan Script\n");
+    snprintf(p4, sizeof(p4), "%s/t2.md", dir);
+    write_text_file(p4, "---\ntitle: Tibetan Meditation Practice\n---\n# Tibetan Texts\n");
+
+    td3_corpus *c = td3_corpus_scan(dir, 0, 512u);
+    TD3_ASSERT(c != NULL && c->doc_count == 4);
+    for (size_t i = 0; i < c->node_count; ++i) {
+        const char *title = c->docs[c->nodes[i].doc_idx].title;
+        if (title && strstr(title, "Vulkan")) {
+            c->nodes[i].cluster_id = 0u;
+            c->nodes[i].pos3d = (td3_vec3){-5.0f, 0.0f, 0.0f};
+        } else {
+            c->nodes[i].cluster_id = 1u;
+            c->nodes[i].pos3d = (td3_vec3){5.0f, 0.0f, 0.0f};
+        }
+    }
+
+    td3_region_label regions[TD3_MAX_REGIONS];
+    size_t rc = td3_corpus_compute_regions(c, regions, TD3_MAX_REGIONS);
+    TD3_ASSERT(rc == TD3_MAX_REGIONS);
+    TD3_ASSERT(regions[0].node_count > 0 && strstr(regions[0].label, "Vulkan") != NULL);
+    TD3_ASSERT(regions[1].node_count > 0 && strstr(regions[1].label, "Tibetan") != NULL);
+    TD3_ASSERT_NEAR(regions[0].centroid.x, -5.0f, 1e-4);
+    TD3_ASSERT_NEAR(regions[1].centroid.x, 5.0f, 1e-4);
+
+    td3_corpus_destroy(c);
+    remove(p1);
+    remove(p2);
+    remove(p3);
+    remove(p4);
+    rmdir(dir);
+}
+
+static void test_subregion_labels(void) {
+    char tmpl[] = "/tmp/td3_test_sub_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TD3_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    const char *names[6] = {"a1.md", "a2.md", "b1.md", "b2.md", "c1.md", "c2.md"};
+    const char *contents[6] = {
+        "---\ntitle: Vulkan Shaders\n---\n# Vulkan\n",
+        "---\ntitle: Vulkan Pipelines\n---\n# Vulkan\n",
+        "---\ntitle: Wayland Protocols\n---\n# Wayland\n",
+        "---\ntitle: Wayland Surfaces\n---\n# Wayland\n",
+        "---\ntitle: Audio Mixing\n---\n# Audio\n",
+        "---\ntitle: Audio Synthesis\n---\n# Audio\n",
+    };
+    char p[512];
+    for (int i = 0; i < 6; ++i) {
+        snprintf(p, sizeof(p), "%s/%s", dir, names[i]);
+        write_text_file(p, contents[i]);
+    }
+
+    td3_corpus *c = td3_corpus_scan(dir, 0, 512u);
+    TD3_ASSERT(c != NULL && c->doc_count == 6);
+    for (size_t i = 0; i < c->node_count; ++i) {
+        const char *title = c->docs[c->nodes[i].doc_idx].title;
+        c->nodes[i].cluster_id = 0u;
+        if (title && strstr(title, "Vulkan")) c->nodes[i].pos3d = (td3_vec3){-10.0f, 0.0f, 0.0f};
+        else if (title && strstr(title, "Wayland")) c->nodes[i].pos3d = (td3_vec3){0.0f, 10.0f, 0.0f};
+        else c->nodes[i].pos3d = (td3_vec3){10.0f, 0.0f, 0.0f};
+    }
+
+    td3_region_label subs[TD3_MAX_SUB_REGIONS];
+    size_t sc = td3_corpus_compute_subregions(c, subs, TD3_MAX_SUB_REGIONS);
+    TD3_ASSERT_EQ(sc, TD3_MAX_SUB_REGIONS);
+    bool saw_vulkan = false, saw_wayland = false, saw_audio = false;
+    for (uint32_t k = 0; k < 3u; ++k) {
+        TD3_ASSERT_EQ(subs[k].cluster_id, 0u);
+        TD3_ASSERT(subs[k].node_count > 0);
+        if (strstr(subs[k].label, "Vulkan")) saw_vulkan = true;
+        if (strstr(subs[k].label, "Wayland")) saw_wayland = true;
+        if (strstr(subs[k].label, "Audio")) saw_audio = true;
+    }
+    TD3_ASSERT(saw_vulkan && saw_wayland && saw_audio);
+
+    td3_corpus_destroy(c);
+    for (int i = 0; i < 6; ++i) {
+        snprintf(p, sizeof(p), "%s/%s", dir, names[i]);
+        remove(p);
+    }
+    rmdir(dir);
+}
+
+static void test_hybrid_search(void) {
+    char tmpl[] = "/tmp/td3_test_hyb_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TD3_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    char p1[512], p2[512];
+    snprintf(p1, sizeof(p1), "%s/wvb.md", dir);
+    write_text_file(p1, "---\ntitle: Wernher von Braun\n---\n# Wernher von Braun\nRocket engineer.\n");
+    snprintf(p2, sizeof(p2), "%s/book.md", dir);
+    write_text_file(p2, "---\ntitle: Space Travel Book\n---\n# Space Travel Book\nYouth reading.\n");
+
+    td3_corpus *c = td3_corpus_scan(dir, 0, 512u);
+    TD3_ASSERT(c != NULL && c->doc_count == 2);
+    TD3_ASSERT(td3_corpus_alloc_embeddings(c, 4u));
+    float qvec[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+    for (size_t i = 0; i < c->node_count; ++i) {
+        const char *title = c->docs[c->nodes[i].doc_idx].title;
+        float *ev = c->embeddings + i * 4u;
+        if (title && strstr(title, "Wernher")) {
+            ev[0] = 0.2f; ev[1] = 0.98f; ev[2] = 0.0f; ev[3] = 0.0f;
+        } else {
+            ev[0] = 1.0f; ev[1] = 0.0f; ev[2] = 0.0f; ev[3] = 0.0f;
+        }
+    }
+
+    size_t hits[5];
+    float scores[5];
+    size_t n = td3_corpus_hybrid_search(c, "wernher von braun", qvec, 5u, hits, scores);
+    TD3_ASSERT_EQ(n, 2);
+    TD3_ASSERT(strcmp(c->docs[c->nodes[hits[0]].doc_idx].title, "Wernher von Braun") == 0);
+    TD3_ASSERT(strcmp(c->docs[c->nodes[hits[1]].doc_idx].title, "Space Travel Book") == 0);
+
+    size_t ln = td3_corpus_hybrid_search(c, "Wernher von Braun", NULL, 5u, hits, scores);
+    TD3_ASSERT_EQ(ln, 1);
+    TD3_ASSERT(strcmp(c->docs[c->nodes[hits[0]].doc_idx].title, "Wernher von Braun") == 0);
+
+    td3_corpus_destroy(c);
+    remove(p1);
+    remove(p2);
+    rmdir(dir);
+}
+
 int main(void) {
     test_corpus_cache_and_knn();
     test_oversized_block_and_masked_cache();
     test_autolinks();
+    test_region_labels();
+    test_subregion_labels();
+    test_hybrid_search();
     test_umap_clusters();
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);

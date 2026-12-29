@@ -248,6 +248,10 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
         case XKB_KEY_space:
             if (pressed) wl->input.key_space = true;
             break;
+        case XKB_KEY_l:
+        case XKB_KEY_L:
+            if (pressed) wl->input.key_l = true;
+            break;
         case XKB_KEY_Tab:
             if (pressed) wl->input.toggle_mode = true;
             break;
@@ -634,6 +638,7 @@ void td3_wl_consume_input(td3_wayland *wl, td3_wl_input *out_input) {
     wl->input.key_backspace = false;
     wl->input.key_escape = false;
     wl->input.key_space = false;
+    wl->input.key_l = false;
     wl->input.nav_up = wl->input.nav_down = wl->input.nav_left = wl->input.nav_right = false;
     wl->input.click_event = false;
     wl->input.double_click = false;

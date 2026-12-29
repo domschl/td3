@@ -26,7 +26,7 @@
 #define TD3_MAX_MID_CARDS        160u
 #define TD3_MAX_SPHERE_NEIGHBORS 20u
 #define TD3_KNN_SEARCH_POOL      80u
-#define TD3_MAX_FREEFLY_CARDS    6u
+#define TD3_MAX_FREEFLY_CARDS    14u
 
 typedef struct card_vis_state {
     size_t node_idx;
@@ -186,24 +186,6 @@ static double now_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
-static bool contains_ci(const char *hay, const char *needle) {
-    if (!hay || !needle || !needle[0]) return false;
-    size_t nlen = strlen(needle);
-    size_t hlen = strlen(hay);
-    if (hlen < nlen) return false;
-    for (size_t i = 0; i + nlen <= hlen; ++i) {
-        bool ok = true;
-        for (size_t j = 0; j < nlen; ++j) {
-            if (tolower((unsigned char)hay[i + j]) != tolower((unsigned char)needle[j])) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
-    }
-    return false;
 }
 
 static char *read_file_readonly(const char *path, size_t *out_len) {
@@ -761,6 +743,15 @@ int main(int argc, char **argv) {
         }
     }
 
+    td3_region_label regions[TD3_MAX_REGIONS];
+    td3_region_label subregions[TD3_MAX_SUB_REGIONS];
+    size_t region_count = 0;
+    size_t subregion_count = 0;
+    if (corpus) {
+        region_count = td3_corpus_compute_regions(corpus, regions, TD3_MAX_REGIONS);
+        subregion_count = td3_corpus_compute_subregions(corpus, subregions, TD3_MAX_SUB_REGIONS);
+    }
+
     td3_font_system *font_sys = td3_font_system_create();
     if (!font_sys) {
         fprintf(stderr, "td3: failed to initialize font system\n");
@@ -848,6 +839,7 @@ int main(int argc, char **argv) {
     bool focus_mode = false;
     bool locked_mode = false;
     float focus_blend = 0.0f;
+    float move_blend = 0.0f;
     int64_t focus_center_node = -1;
     float card_scroll_y = 0.0f;
     size_t nav_history[64];
@@ -891,7 +883,7 @@ int main(int argc, char **argv) {
     td3_text_vertex *t3_buf = (td3_text_vertex *)td3_alloc(max_text * sizeof(*t3_buf));
     td3_grid_vertex *left_r_buf = (td3_grid_vertex *)td3_alloc(max_rects * sizeof(*left_r_buf));
     td3_text_vertex *left_t_buf = (td3_text_vertex *)td3_alloc(max_text * sizeof(*left_t_buf));
-    td3_grid_vertex *hud_r_buf = (td3_grid_vertex *)td3_alloc(1024u * sizeof(*hud_r_buf));
+    td3_grid_vertex *hud_r_buf = (td3_grid_vertex *)td3_alloc(2048u * sizeof(*hud_r_buf));
     td3_text_vertex *hud_t_buf = (td3_text_vertex *)td3_alloc(16384u * sizeof(*hud_t_buf));
     const size_t max_imgs = 256u;
     td3_image_quad *img3d_buf = (td3_image_quad *)td3_alloc(max_imgs * sizeof(*img3d_buf));
@@ -902,6 +894,7 @@ int main(int argc, char **argv) {
     int64_t selected_node = corpus ? 0 : -1;
     int64_t last_selected_doc = -1;
     float left_scroll_y = 0.0f;
+    bool show_region_labels = true;
 
     bool search_active = false;
     char search_buf[128] = {0};
@@ -947,34 +940,47 @@ int main(int argc, char **argv) {
                 search_active = false;
             } else if (in.key_backspace) {
                 if (search_len > 0) search_buf[--search_len] = '\0';
+                if (corpus) {
+                    memset(search_mask, 0, corpus->node_count * sizeof(bool));
+                    if (search_len > 0) {
+                        hit_count = td3_corpus_hybrid_search(corpus, search_buf, NULL, 15u, hit_indices, hit_sims);
+                        for (size_t h = 0; h < hit_count; ++h) search_mask[hit_indices[h]] = true;
+                    } else {
+                        hit_count = 0;
+                    }
+                }
             } else if (in.key_enter) {
                 search_active = false;
-                if (corpus && search_len > 0 && embedder && corpus->embed_dim > 0) {
+                if (corpus && search_len > 0) {
                     float qvec[4096];
-                    uint32_t qdim = corpus->embed_dim;
-                    const char *qtexts[1] = {search_buf};
-                    size_t qlens[1] = {search_len};
-                    if (td3_embed_batch(embedder, qtexts, qlens, 1u, qvec, &qdim)) {
-                        hit_count = td3_knn_search(corpus->embeddings, corpus->node_count, corpus->embed_dim,
-                                                   qvec, 15u, SIZE_MAX, hit_indices, hit_sims);
-                        memset(search_mask, 0, corpus->node_count * sizeof(bool));
-                        for (size_t h = 0; h < hit_count; ++h) search_mask[hit_indices[h]] = true;
-                        if (hit_count > 0) {
-                            int64_t nc = (int64_t)hit_indices[0];
-                            if (focus_mode && focus_center_node != nc && prev_vis_count > 0) {
-                                memcpy(swap_from_cards, prev_vis_cards, prev_vis_count * sizeof(card_vis_state));
-                                swap_from_count = prev_vis_count;
-                                swap_t = 0.0f;
-                            }
-                            selected_node = nc;
-                            focus_center_node = nc;
-                            td3_vec3 tp = corpus->nodes[hit_indices[0]].pos3d;
-                            focus_mode = true;
-                            capture_focus_frame(&fly_cam, tp, &focus_fwd, &focus_right, &focus_up);
-                            auto_look_at = tp;
-                            auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, 3.5f));
-                            autopilot = true;
+                    bool has_qvec = false;
+                    if (embedder && corpus->embed_dim > 0) {
+                        uint32_t qdim = corpus->embed_dim;
+                        const char *qtexts[1] = {search_buf};
+                        size_t qlens[1] = {search_len};
+                        has_qvec = td3_embed_batch(embedder, qtexts, qlens, 1u, qvec, &qdim);
+                    }
+                    hit_count = td3_corpus_hybrid_search(corpus, search_buf, has_qvec ? qvec : NULL,
+                                                         15u, hit_indices, hit_sims);
+                    memset(search_mask, 0, corpus->node_count * sizeof(bool));
+                    for (size_t h = 0; h < hit_count; ++h) search_mask[hit_indices[h]] = true;
+                    if (hit_count > 0) {
+                        int64_t nc = (int64_t)hit_indices[0];
+                        if (focus_mode && focus_center_node != nc && prev_vis_count > 0) {
+                            memcpy(swap_from_cards, prev_vis_cards, prev_vis_count * sizeof(card_vis_state));
+                            swap_from_count = prev_vis_count;
+                            swap_t = 0.0f;
                         }
+                        selected_node = nc;
+                        focus_center_node = nc;
+                        card_scroll_y = 0.0f;
+                        locked_mode = false;
+                        td3_vec3 tp = corpus->nodes[hit_indices[0]].pos3d;
+                        focus_mode = true;
+                        capture_focus_frame(&fly_cam, tp, &focus_fwd, &focus_right, &focus_up);
+                        auto_look_at = tp;
+                        auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, 3.5f));
+                        autopilot = true;
                     }
                 }
             } else if (in.text_len > 0) {
@@ -985,15 +991,8 @@ int main(int argc, char **argv) {
                 search_buf[search_len] = '\0';
                 if (corpus) {
                     memset(search_mask, 0, corpus->node_count * sizeof(bool));
-                    hit_count = 0;
-                    for (size_t i = 0; i < corpus->node_count; ++i) {
-                        const td3_chunk_node *cn = &corpus->nodes[i];
-                        const td3_doc_entry *de = &corpus->docs[cn->doc_idx];
-                        if (contains_ci(de->title, search_buf) || contains_ci(cn->heading, search_buf)) {
-                            search_mask[i] = true;
-                            if (hit_count < 15u) hit_indices[hit_count++] = i;
-                        }
-                    }
+                    hit_count = td3_corpus_hybrid_search(corpus, search_buf, NULL, 15u, hit_indices, hit_sims);
+                    for (size_t h = 0; h < hit_count; ++h) search_mask[hit_indices[h]] = true;
                 }
             }
         } else {
@@ -1119,6 +1118,9 @@ int main(int argc, char **argv) {
             }
             if (in.key_slash && corpus) {
                 search_active = true;
+            }
+            if (in.key_l && corpus) {
+                show_region_labels = !show_region_labels;
             }
             if (in.toggle_mode && !corpus) {
                 single_mode_2d = !single_mode_2d;
@@ -1276,6 +1278,12 @@ int main(int argc, char **argv) {
                 swap_t += dt / 0.36f;
                 if (swap_t > 1.0f) swap_t = 1.0f;
             }
+            float cam_speed = td3_vec3_len(fly_cam.vel);
+            float target_move = (!focus_mode && cam_speed > 0.35f) ? ((cam_speed - 0.35f) / 2.2f) : 0.0f;
+            if (target_move > 1.0f) target_move = 1.0f;
+            float mrate = (target_move > move_blend) ? 10.0f : 4.5f;
+            move_blend += (target_move - move_blend) * (1.0f - expf(-mrate * dt));
+            if (target_move <= 0.0f && move_blend < 0.005f) move_blend = 0.0f;
         }
 
         td3_mat4 view_proj = corpus
@@ -1407,7 +1415,7 @@ int main(int argc, char **argv) {
             int loads_this_frame = 0;
 
             /* Top HUD bar */
-            emit_solid_quad_2d(hud_r_buf, &hr_count, 1024u, 0.0f, 0.0f, (float)fb_w, 42.0f,
+            emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, 0.0f, 0.0f, (float)fb_w, 42.0f,
                                (td3_vec4){0.04f, 0.05f, 0.07f, 0.96f});
             active_card_valid = false;
             active_card_layout = NULL;
@@ -1757,14 +1765,15 @@ int main(int argc, char **argv) {
                     memcpy(prev_vis_cards, cur_vis_cards, cur_vis_count * sizeof(card_vis_state));
                     prev_vis_count = cur_vis_count;
                 } else {
-                    /* Free-Fly Mode: tighter cap (max 6 gaze-weighted cards), no yellow connection lines */
+                    /* Free-Fly Mode: smooth cone/distance-faded cards radially aligned to the flight corridor */
                     float cand_score[TD3_MAX_FREEFLY_CARDS];
+                    float cand_dot[TD3_MAX_FREEFLY_CARDS];
                     for (size_t m = 0; m < mid_count; ++m) {
-                        if (mid_cands[m].dist > 11.0f) break;
+                        if (mid_cands[m].dist > 11.5f) break;
                         td3_vec3 to_n = td3_vec3_sub(corpus->nodes[mid_cands[m].node_idx].pos3d, cam_pos);
                         float d = mid_cands[m].dist;
                         float dot_f = (d > 1e-4f) ? td3_vec3_dot(td3_vec3_scale(to_n, 1.0f / d), fwd) : 1.0f;
-                        if (!(mid_cands[m].is_selected && d < 8.0f) && dot_f <= 0.35f) continue;
+                        if (!(mid_cands[m].is_selected && d < 8.0f) && dot_f <= 0.12f) continue;
                         float score = d * (1.0f + 1.8f * (1.0f - dot_f));
 
                         bool dup = false;
@@ -1778,62 +1787,83 @@ int main(int argc, char **argv) {
                             while (p > 0 && cand_score[p - 1u] > score) {
                                 full_cands[p] = full_cands[p - 1u];
                                 cand_score[p] = cand_score[p - 1u];
+                                cand_dot[p] = cand_dot[p - 1u];
                                 p--;
                             }
                             full_cands[p] = mid_cands[m];
                             cand_score[p] = score;
+                            cand_dot[p] = dot_f;
                         } else if (score < cand_score[TD3_MAX_FREEFLY_CARDS - 1u]) {
                             size_t p = TD3_MAX_FREEFLY_CARDS - 1u;
                             while (p > 0 && cand_score[p - 1u] > score) {
                                 full_cands[p] = full_cands[p - 1u];
                                 cand_score[p] = cand_score[p - 1u];
+                                cand_dot[p] = cand_dot[p - 1u];
                                 p--;
                             }
                             full_cands[p] = mid_cands[m];
                             cand_score[p] = score;
+                            cand_dot[p] = dot_f;
                         }
                     }
 
-                    /* Visual Stack Fan-Out for the small Free-Fly card set */
+                    /* Smooth far, near, and view-cone fades (prevents popping) */
                     td3_vec3 vis_pos[TD3_MAX_FREEFLY_CARDS];
                     float card_s[TD3_MAX_FREEFLY_CARDS];
                     bool is_primary[TD3_MAX_FREEFLY_CARDS];
                     for (size_t i = 0; i < full_count; ++i) {
                         vis_pos[i] = corpus->nodes[full_cands[i].node_idx].pos3d;
                         is_primary[i] = (i == 0);
-                        float t = (11.5f - full_cands[i].dist) / 6.0f;
+                        float t = (11.5f - full_cands[i].dist) / 4.5f;
                         if (t < 0.0f) t = 0.0f;
                         if (t > 1.0f) t = 1.0f;
-                        card_s[i] = t * t * (3.0f - 2.0f * t);
+                        float nt = (full_cands[i].dist - 0.6f) / 1.6f;
+                        if (nt < 0.0f) nt = 0.0f;
+                        if (nt > 1.0f) nt = 1.0f;
+                        float ct = (cand_dot[i] - 0.12f) / 0.38f;
+                        if (ct < 0.0f) ct = 0.0f;
+                        if (ct > 1.0f) ct = 1.0f;
+                        if (full_cands[i].is_selected && full_cands[i].dist < 8.0f) ct = 1.0f;
+                        float far_s = t * t * (3.0f - 2.0f * t);
+                        float near_s = nt * nt * (3.0f - 2.0f * nt);
+                        float cone_s = ct * ct * (3.0f - 2.0f * ct);
+                        card_s[i] = far_s * near_s * cone_s;
                     }
-                    for (int it = 0; it < 3; ++it) {
-                        for (size_t i = 0; i < full_count; ++i) {
-                            for (size_t j = i + 1u; j < full_count; ++j) {
-                                td3_vec3 diff = td3_vec3_sub(vis_pos[j], vis_pos[i]);
-                                float dz = td3_vec3_dot(diff, fwd);
-                                if (fabsf(dz) > 1.8f) continue;
-                                float dx = td3_vec3_dot(diff, right);
-                                float dy = td3_vec3_dot(diff, up);
-                                float min_w = (card_s[i] + card_s[j]) * 0.70f;
-                                float min_h = (card_s[i] + card_s[j]) * 0.85f;
-                                float ox = min_w - fabsf(dx);
-                                float oy = min_h - fabsf(dy);
-                                if (ox > 0.0f && oy > 0.0f) {
-                                    td3_vec3 push = (ox < oy)
-                                        ? td3_vec3_scale(right, (dx >= 0.0f ? 1.0f : -1.0f) * ox * 0.55f)
-                                        : td3_vec3_scale(up, (dy >= 0.0f ? 1.0f : -1.0f) * oy * 0.55f);
-                                    if (is_primary[i]) {
-                                        vis_pos[j] = td3_vec3_add(vis_pos[j], td3_vec3_scale(push, 1.8f));
-                                    } else if (is_primary[j]) {
-                                        vis_pos[i] = td3_vec3_sub(vis_pos[i], td3_vec3_scale(push, 1.8f));
-                                    } else {
-                                        vis_pos[i] = td3_vec3_sub(vis_pos[i], push);
-                                        vis_pos[j] = td3_vec3_add(vis_pos[j], push);
+                    /* Lateral fan-out only when stationary/slow so cards stay locked to 3D trajectories in flight */
+                    float fan_w = 1.0f - move_blend;
+                    if (fan_w > 0.05f) {
+                        for (int it = 0; it < 3; ++it) {
+                            for (size_t i = 0; i < full_count; ++i) {
+                                for (size_t j = i + 1u; j < full_count; ++j) {
+                                    td3_vec3 diff = td3_vec3_sub(vis_pos[j], vis_pos[i]);
+                                    float dz = td3_vec3_dot(diff, fwd);
+                                    if (fabsf(dz) > 1.8f) continue;
+                                    float dx = td3_vec3_dot(diff, right);
+                                    float dy = td3_vec3_dot(diff, up);
+                                    float min_w = (card_s[i] + card_s[j]) * 0.70f;
+                                    float min_h = (card_s[i] + card_s[j]) * 0.85f;
+                                    float ox = min_w - fabsf(dx);
+                                    float oy = min_h - fabsf(dy);
+                                    if (ox > 0.0f && oy > 0.0f) {
+                                        td3_vec3 push = (ox < oy)
+                                            ? td3_vec3_scale(right, (dx >= 0.0f ? 1.0f : -1.0f) * ox * 0.55f * fan_w)
+                                            : td3_vec3_scale(up, (dy >= 0.0f ? 1.0f : -1.0f) * oy * 0.55f * fan_w);
+                                        if (is_primary[i]) {
+                                            vis_pos[j] = td3_vec3_add(vis_pos[j], td3_vec3_scale(push, 1.8f));
+                                        } else if (is_primary[j]) {
+                                            vis_pos[i] = td3_vec3_sub(vis_pos[i], td3_vec3_scale(push, 1.8f));
+                                        } else {
+                                            vis_pos[i] = td3_vec3_sub(vis_pos[i], push);
+                                            vis_pos[j] = td3_vec3_add(vis_pos[j], push);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+
+                    float v_len = td3_vec3_len(fly_cam.vel);
+                    td3_vec3 v_dir = (v_len > 0.15f) ? td3_vec3_scale(fly_cam.vel, 1.0f / v_len) : fwd;
 
                     /* Emit back-to-front (draw index 0 last so primary card stays crisp on top) */
                     for (size_t ri = full_count; ri > 0; --ri) {
@@ -1849,20 +1879,52 @@ int main(int argc, char **argv) {
 
                         is_card_node[cc->node_idx] = true;
                         float s = card_s[i];
-                        if (s < 0.08f) continue;
+                        if (s < 0.04f) continue;
 
-                        float base_sc = is_primary[i] ? 0.0021f : 0.00115f;
+                        float base_sc = is_primary[i]
+                            ? (0.00145f + (0.00068f - 0.00145f) * move_blend)
+                            : (0.00090f + (0.00055f - 0.00090f) * move_blend);
                         float dscale = base_sc * s;
-                        float clip_y = is_primary[i] ? 720.0f : 380.0f;
+                        float clip_y = is_primary[i]
+                            ? (520.0f + (260.0f - 520.0f) * move_blend)
+                            : (320.0f + (220.0f - 320.0f) * move_blend);
                         float ch_px = clayout->height < clip_y ? clayout->height : clip_y;
                         td3_vec3 np = vis_pos[i];
+                        td3_vec3 c_right = right;
+                        td3_vec3 c_up = up;
+                        td3_vec3 c_down = down;
+                        if (move_blend > 0.01f) {
+                            td3_vec3 rel = td3_vec3_sub(np, cam_pos);
+                            float along = td3_vec3_dot(rel, v_dir);
+                            td3_vec3 r_perp = td3_vec3_sub(rel, td3_vec3_scale(v_dir, along));
+                            float r_rad = td3_vec3_len(r_perp);
+                            td3_vec3 out_dir = (r_rad > 1e-3f)
+                                ? td3_vec3_scale(r_perp, 1.0f / r_rad)
+                                : ((i & 1u) ? right : td3_vec3_scale(right, -1.0f));
+                            if (r_rad < 0.85f) {
+                                np = td3_vec3_add(np, td3_vec3_scale(out_dir, (0.85f - r_rad) * 0.70f * move_blend));
+                            }
+                            td3_vec3 n_inward = td3_vec3_scale(out_dir, -1.0f);
+                            td3_vec3 n_target = td3_vec3_normalize(td3_vec3_add(
+                                td3_vec3_scale(n_inward, 0.82f),
+                                td3_vec3_scale(fwd, -0.57f)
+                            ));
+                            td3_vec3 card_n = vec3_lerp_norm(td3_vec3_scale(fwd, -1.0f), n_target, move_blend);
+                            td3_vec3 cr = td3_vec3_cross(up, card_n);
+                            if (td3_vec3_len(cr) < 1e-3f) {
+                                cr = right;
+                            }
+                            c_right = td3_vec3_normalize(cr);
+                            c_up = td3_vec3_normalize(td3_vec3_cross(card_n, c_right));
+                            c_down = td3_vec3_scale(c_up, -1.0f);
+                        }
                         td3_vec3 origin = td3_vec3_add(
-                            td3_vec3_sub(np, td3_vec3_scale(right, clayout->width * 0.5f * dscale)),
-                            td3_vec3_scale(up, ch_px * 0.5f * dscale)
+                            td3_vec3_sub(np, td3_vec3_scale(c_right, clayout->width * 0.5f * dscale)),
+                            td3_vec3_scale(c_up, ch_px * 0.5f * dscale)
                         );
                         size_t prev_r = r3_count;
                         size_t prev_t = t3_count;
-                        td3_layout_emit_3d_window_ex(clayout, origin, right, down, dscale, 0.0f, clip_y,
+                        td3_layout_emit_3d_window_ex(clayout, origin, c_right, c_down, dscale, 0.0f, clip_y,
                                                      tmp_rects, max_rects, &r3_count,
                                                      tmp_text, max_text, &t3_count,
                                                      img3d_buf, max_imgs, &i3_count);
@@ -1876,10 +1938,10 @@ int main(int argc, char **argv) {
                         float cw = (clayout->width + 48.0f) * dscale;
                         float ch = (ch_px + 44.0f) * dscale;
                         td3_vec3 corners[4] = {
-                            td3_vec3_sub(td3_vec3_add(origin, td3_vec3_scale(up, 22.0f * dscale)), td3_vec3_scale(right, 24.0f * dscale)),
-                            td3_vec3_add(td3_vec3_add(origin, td3_vec3_scale(up, 22.0f * dscale)), td3_vec3_scale(right, cw - 24.0f * dscale)),
-                            td3_vec3_sub(td3_vec3_add(origin, td3_vec3_scale(down, ch - 22.0f * dscale)), td3_vec3_scale(right, 24.0f * dscale)),
-                            td3_vec3_add(td3_vec3_add(origin, td3_vec3_scale(down, ch - 22.0f * dscale)), td3_vec3_scale(right, cw - 24.0f * dscale)),
+                            td3_vec3_sub(td3_vec3_add(origin, td3_vec3_scale(c_up, 22.0f * dscale)), td3_vec3_scale(c_right, 24.0f * dscale)),
+                            td3_vec3_add(td3_vec3_add(origin, td3_vec3_scale(c_up, 22.0f * dscale)), td3_vec3_scale(c_right, cw - 24.0f * dscale)),
+                            td3_vec3_sub(td3_vec3_add(origin, td3_vec3_scale(c_down, ch - 22.0f * dscale)), td3_vec3_scale(c_right, 24.0f * dscale)),
+                            td3_vec3_add(td3_vec3_add(origin, td3_vec3_scale(c_down, ch - 22.0f * dscale)), td3_vec3_scale(c_right, cw - 24.0f * dscale)),
                         };
                         float bx0, by0, bx1, by1, bdepth;
                         if (project_card_box(corners, view_proj, split_x, right_w, fb_h, &bx0, &by0, &bx1, &by1, &bdepth)) {
@@ -1894,12 +1956,13 @@ int main(int argc, char **argv) {
 
                         if (cc->is_selected) {
                             card_shown_sel = true;
-                            td3_vec3 boff = td3_vec3_scale(fwd, 0.01f);
+                            td3_vec3 c_norm = td3_vec3_normalize(td3_vec3_cross(c_right, c_up));
+                            td3_vec3 boff = td3_vec3_scale(c_norm, -0.01f);
                             float pad = 0.03f;
-                            td3_vec3 b0 = td3_vec3_add(td3_vec3_sub(td3_vec3_add(corners[0], boff), td3_vec3_scale(right, pad)), td3_vec3_scale(up, pad));
-                            td3_vec3 b1 = td3_vec3_add(td3_vec3_add(td3_vec3_add(corners[1], boff), td3_vec3_scale(right, pad)), td3_vec3_scale(up, pad));
-                            td3_vec3 b2 = td3_vec3_add(td3_vec3_add(td3_vec3_add(corners[3], boff), td3_vec3_scale(right, pad)), td3_vec3_scale(down, pad));
-                            td3_vec3 b3 = td3_vec3_add(td3_vec3_sub(td3_vec3_add(corners[2], boff), td3_vec3_scale(right, pad)), td3_vec3_scale(down, pad));
+                            td3_vec3 b0 = td3_vec3_add(td3_vec3_sub(td3_vec3_add(corners[0], boff), td3_vec3_scale(c_right, pad)), td3_vec3_scale(c_up, pad));
+                            td3_vec3 b1 = td3_vec3_add(td3_vec3_add(td3_vec3_add(corners[1], boff), td3_vec3_scale(c_right, pad)), td3_vec3_scale(c_up, pad));
+                            td3_vec3 b2 = td3_vec3_add(td3_vec3_add(td3_vec3_add(corners[3], boff), td3_vec3_scale(c_right, pad)), td3_vec3_scale(c_down, pad));
+                            td3_vec3 b3 = td3_vec3_add(td3_vec3_sub(td3_vec3_add(corners[2], boff), td3_vec3_scale(c_right, pad)), td3_vec3_scale(c_down, pad));
                             emit_solid_quad_3d(r3_buf, &r3_count, max_rects, b0, b1, b2, b3,
                                                (td3_vec4){0.42f, 0.72f, 0.98f, 1.0f});
                         }
@@ -1936,6 +1999,111 @@ int main(int argc, char **argv) {
                     col.w = 0.28f;
                 }
                 point_verts[pcount++] = (td3_grid_vertex){cn->pos3d, col};
+            }
+
+            /* Floating c-TF-IDF captions: cross-fade macro cluster -> 3 spatial sub-clusters on zoom */
+            if (show_region_labels && focus_blend < 0.90f && region_count > 0) {
+                for (size_t r = 0; r < region_count; ++r) {
+                    const td3_region_label *rg = &regions[r];
+                    if (rg->node_count == 0 || !rg->label[0]) continue;
+                    float dist = td3_vec3_len(td3_vec3_sub(rg->centroid, cam_pos));
+                    float macro_fade = (dist - 11.0f) / 5.0f;
+                    if (macro_fade < 0.0f) macro_fade = 0.0f;
+                    if (macro_fade > 1.0f) macro_fade = 1.0f;
+                    float alpha = macro_fade * (1.0f - focus_blend);
+                    if (alpha < 0.04f) continue;
+
+                    td3_vec4 clip = td3_mat4_mul_vec4(view_proj, (td3_vec4){rg->centroid.x, rg->centroid.y, rg->centroid.z, 1.0f});
+                    if (clip.w <= 0.1f) continue;
+                    float sx = (float)split_x + ((clip.x / clip.w) * 0.5f + 0.5f) * (float)right_w;
+                    float sy = ((clip.y / clip.w) * 0.5f + 0.5f) * (float)fb_h;
+                    if (sx < (float)split_x + 20.0f || sx > (float)fb_w - 20.0f || sy < 58.0f || sy > (float)fb_h - 16.0f) continue;
+                    if (has_sel_occ && sx >= occ_x0 - 20.0f && sx <= occ_x1 + 20.0f && sy >= occ_y0 - 12.0f && sy <= occ_y1 + 12.0f) continue;
+
+                    td3_shaped_glyph *glyphs = NULL;
+                    size_t gcount = 0;
+                    float adv = 0.0f;
+                    if (!td3_font_shape_utf8(fonts.faces[TD3_FONT_SCRIPT], rg->label, strlen(rg->label),
+                                             &frame_arena, &glyphs, &gcount, &adv) || gcount == 0) {
+                        continue;
+                    }
+                    float pad_x = 10.0f;
+                    float pad_y = 6.0f;
+                    float tx = sx - adv * 0.5f;
+                    float ty = sy + 4.0f;
+                    td3_vec4 base_col = g_cluster_colors[rg->cluster_id & 7u];
+                    emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u,
+                                       tx - pad_x, ty - 14.0f - pad_y * 0.5f,
+                                       tx + adv + pad_x, ty + 4.0f + pad_y * 0.5f,
+                                       (td3_vec4){0.05f, 0.06f, 0.09f, 0.72f * alpha});
+                    emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u,
+                                       tx - pad_x, ty - 14.0f - pad_y * 0.5f,
+                                       tx - pad_x + 3.0f, ty + 4.0f + pad_y * 0.5f,
+                                       (td3_vec4){base_col.x, base_col.y, base_col.z, 0.95f * alpha});
+                    td3_vec4 text_col = {
+                        base_col.x + (1.0f - base_col.x) * 0.35f,
+                        base_col.y + (1.0f - base_col.y) * 0.35f,
+                        base_col.z + (1.0f - base_col.z) * 0.35f,
+                        alpha
+                    };
+                    ht_count += emit_hud_text(fonts.faces[TD3_FONT_SCRIPT], &frame_arena, rg->label,
+                                              tx, ty, text_col,
+                                              hud_t_buf + ht_count, 16384u - ht_count);
+                }
+
+                for (size_t s = 0; s < subregion_count; ++s) {
+                    const td3_region_label *sg = &subregions[s];
+                    if (sg->node_count == 0 || !sg->label[0]) continue;
+                    uint32_t pc = sg->cluster_id & 7u;
+                    float macro_d = td3_vec3_len(td3_vec3_sub(regions[pc].centroid, cam_pos));
+                    float macro_fade = (macro_d - 11.0f) / 5.0f;
+                    if (macro_fade < 0.0f) macro_fade = 0.0f;
+                    if (macro_fade > 1.0f) macro_fade = 1.0f;
+                    float sub_in = 1.0f - macro_fade;
+                    float sub_d = td3_vec3_len(td3_vec3_sub(sg->centroid, cam_pos));
+                    float sub_close = (sub_d - 3.2f) / 2.3f;
+                    if (sub_close < 0.0f) sub_close = 0.0f;
+                    if (sub_close > 1.0f) sub_close = 1.0f;
+                    float alpha = sub_in * sub_close * (1.0f - focus_blend);
+                    if (alpha < 0.04f) continue;
+
+                    td3_vec4 clip = td3_mat4_mul_vec4(view_proj, (td3_vec4){sg->centroid.x, sg->centroid.y, sg->centroid.z, 1.0f});
+                    if (clip.w <= 0.1f) continue;
+                    float sx = (float)split_x + ((clip.x / clip.w) * 0.5f + 0.5f) * (float)right_w;
+                    float sy = ((clip.y / clip.w) * 0.5f + 0.5f) * (float)fb_h;
+                    if (sx < (float)split_x + 20.0f || sx > (float)fb_w - 20.0f || sy < 58.0f || sy > (float)fb_h - 16.0f) continue;
+                    if (has_sel_occ && sx >= occ_x0 - 20.0f && sx <= occ_x1 + 20.0f && sy >= occ_y0 - 12.0f && sy <= occ_y1 + 12.0f) continue;
+
+                    td3_shaped_glyph *glyphs = NULL;
+                    size_t gcount = 0;
+                    float adv = 0.0f;
+                    if (!td3_font_shape_utf8(fonts.faces[TD3_FONT_SCRIPT], sg->label, strlen(sg->label),
+                                             &frame_arena, &glyphs, &gcount, &adv) || gcount == 0) {
+                        continue;
+                    }
+                    float pad_x = 8.0f;
+                    float pad_y = 5.0f;
+                    float tx = sx - adv * 0.5f;
+                    float ty = sy + 4.0f;
+                    td3_vec4 base_col = g_cluster_colors[pc];
+                    emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u,
+                                       tx - pad_x, ty - 14.0f - pad_y * 0.5f,
+                                       tx + adv + pad_x, ty + 4.0f + pad_y * 0.5f,
+                                       (td3_vec4){0.05f, 0.06f, 0.09f, 0.72f * alpha});
+                    emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u,
+                                       tx - pad_x, ty - 14.0f - pad_y * 0.5f,
+                                       tx - pad_x + 3.0f, ty + 4.0f + pad_y * 0.5f,
+                                       (td3_vec4){base_col.x, base_col.y, base_col.z, 0.95f * alpha});
+                    td3_vec4 text_col = {
+                        base_col.x + (1.0f - base_col.x) * 0.35f,
+                        base_col.y + (1.0f - base_col.y) * 0.35f,
+                        base_col.z + (1.0f - base_col.z) * 0.35f,
+                        alpha
+                    };
+                    ht_count += emit_hud_text(fonts.faces[TD3_FONT_SCRIPT], &frame_arena, sg->label,
+                                              tx, ty, text_col,
+                                              hud_t_buf + ht_count, 16384u - ht_count);
+                }
             }
 
             if (search_len > 0) {

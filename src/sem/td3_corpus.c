@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -727,4 +728,494 @@ char *td3_corpus_read_chunk_text(const td3_corpus *corpus, size_t node_idx, size
     buf[got] = '\0';
     if (out_len) *out_len = got;
     return buf;
+}
+
+static bool is_region_stopword(const char *w) {
+    static const char *const stops[] = {
+        "the", "and", "for", "with", "from", "that", "this", "into", "over", "about",
+        "are", "was", "were", "has", "have", "had", "not", "but", "can", "will",
+        "all", "its", "our", "out", "new", "use", "using", "via", "how", "why", "what",
+        "der", "die", "das", "und", "ein", "eine", "einer", "eines", "einem", "einen",
+        "mit", "von", "vom", "für", "auf", "aus", "den", "dem", "des", "ist", "sind",
+        "nicht", "auch", "wie", "bei", "nach", "über", "unter", "zum", "zur", "als",
+        "notes", "note", "wiki", "docs", "doc", "index", "readme", "untitled", "draft",
+        "http", "https", "www", "com", "org", "html", "pdf", "png", "jpg", "jpeg",
+        "section", "chapter", "part", "page", "file", "list", "info", "data",
+        NULL
+    };
+    for (size_t i = 0; stops[i]; ++i) {
+        if (strcmp(w, stops[i]) == 0) return true;
+    }
+    return false;
+}
+
+typedef struct reg_term {
+    bool occupied;
+    uint64_t hash;
+    char key[40];
+    char display[40];
+    uint32_t tf[TD3_MAX_SUB_REGIONS];
+    uint32_t last_doc[TD3_MAX_SUB_REGIONS];
+    uint32_t df_docs;
+    uint32_t last_df_doc;
+} reg_term;
+
+static void reg_term_insert(
+    reg_term *table,
+    size_t cap,
+    const char *raw,
+    size_t len,
+    uint32_t bucket,
+    uint32_t doc_stamp
+) {
+    if (len < 3u || len >= 39u || bucket >= TD3_MAX_SUB_REGIONS) return;
+    bool has_letter = false;
+    char key[40];
+    char disp[40];
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)raw[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80u) has_letter = true;
+        key[i] = (char)((c >= 'A' && c <= 'Z') ? (c + 32u) : c);
+        disp[i] = (char)c;
+    }
+    key[len] = '\0';
+    disp[len] = '\0';
+    if (!has_letter || is_region_stopword(key)) return;
+    if (disp[0] >= 'a' && disp[0] <= 'z') disp[0] = (char)(disp[0] - 32);
+
+    uint64_t h = td3_fnv1a_64(key, len);
+    size_t mask = cap - 1u;
+    size_t idx = (size_t)h & mask;
+    for (size_t i = 0; i < cap; ++i) {
+        reg_term *t = &table[(idx + i) & mask];
+        if (!t->occupied) {
+            t->occupied = true;
+            t->hash = h;
+            memcpy(t->key, key, len + 1u);
+            memcpy(t->display, disp, len + 1u);
+            t->tf[bucket] = 1u;
+            t->last_doc[bucket] = doc_stamp;
+            t->df_docs = 1u;
+            t->last_df_doc = doc_stamp;
+            return;
+        }
+        if (t->hash == h && strcmp(t->key, key) == 0) {
+            if (t->last_doc[bucket] != doc_stamp) {
+                t->last_doc[bucket] = doc_stamp;
+                t->tf[bucket]++;
+            }
+            if (t->last_df_doc != doc_stamp) {
+                t->last_df_doc = doc_stamp;
+                t->df_docs++;
+            }
+            return;
+        }
+    }
+}
+
+static bool is_reg_tok_sep(unsigned char c) {
+    if (c <= 0x20u) return true;
+    if (c < 0x80u) {
+        return !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '-' || c == '_');
+    }
+    return false;
+}
+
+static void reg_extract_tokens(
+    reg_term *table,
+    size_t cap,
+    const char *text,
+    uint32_t bucket,
+    uint32_t doc_stamp
+) {
+    if (!text || !text[0]) return;
+    size_t i = 0;
+    while (text[i]) {
+        while (text[i] && is_reg_tok_sep((unsigned char)text[i])) i++;
+        if (!text[i]) break;
+        size_t s = i;
+        while (text[i] && !is_reg_tok_sep((unsigned char)text[i])) i++;
+        size_t l = i - s;
+        if (l >= 3u && l < 39u) {
+            while (l > 0 && (text[s] == '-' || text[s] == '_')) { s++; l--; }
+            while (l > 0 && (text[s + l - 1u] == '-' || text[s + l - 1u] == '_')) { l--; }
+            if (l >= 3u && !(l == 2u && text[s] == 'm' && text[s + 1u] == 'd')) {
+                reg_term_insert(table, cap, text + s, l, bucket, doc_stamp);
+            }
+        }
+    }
+}
+
+static void compute_bucket_labels(
+    const td3_corpus *corpus,
+    const uint32_t *node_bucket,
+    size_t num_buckets,
+    td3_region_label *out_labels
+) {
+    memset(out_labels, 0, num_buckets * sizeof(*out_labels));
+    for (size_t i = 0; i < corpus->node_count; ++i) {
+        uint32_t b = node_bucket[i];
+        if (b >= num_buckets) continue;
+        const td3_chunk_node *cn = &corpus->nodes[i];
+        out_labels[b].centroid.x += cn->pos3d.x;
+        out_labels[b].centroid.y += cn->pos3d.y;
+        out_labels[b].centroid.z += cn->pos3d.z;
+        out_labels[b].node_count++;
+    }
+    for (size_t b = 0; b < num_buckets; ++b) {
+        if (out_labels[b].node_count > 0) {
+            float inv = 1.0f / (float)out_labels[b].node_count;
+            out_labels[b].centroid.x *= inv;
+            out_labels[b].centroid.y *= inv;
+            out_labels[b].centroid.z *= inv;
+        }
+    }
+
+    size_t table_cap = 16384u;
+    while (table_cap < corpus->doc_count * 8u && table_cap < 262144u) table_cap *= 2u;
+    reg_term *table = (reg_term *)td3_calloc(table_cap, sizeof(*table));
+
+    size_t total_docs = corpus->doc_count > 0 ? corpus->doc_count : 1u;
+    for (size_t d = 0; d < corpus->doc_count; ++d) {
+        const td3_doc_entry *de = &corpus->docs[d];
+        if (de->first_chunk >= corpus->node_count) continue;
+        uint32_t b = node_bucket[de->first_chunk];
+        if (b >= num_buckets) continue;
+        uint32_t stamp = (uint32_t)(d + 1u);
+        reg_extract_tokens(table, table_cap, de->title, b, stamp);
+        reg_extract_tokens(table, table_cap, de->context, b, stamp);
+        reg_extract_tokens(table, table_cap, corpus->nodes[de->first_chunk].heading, b, stamp);
+        if (de->rel_path) {
+            const char *slash = strrchr(de->rel_path, '/');
+            if (slash) {
+                char dir_buf[256];
+                size_t dl = (size_t)(slash - de->rel_path);
+                if (dl >= sizeof(dir_buf)) dl = sizeof(dir_buf) - 1u;
+                memcpy(dir_buf, de->rel_path, dl);
+                dir_buf[dl] = '\0';
+                reg_extract_tokens(table, table_cap, dir_buf, b, stamp);
+            }
+        }
+    }
+
+    for (size_t b = 0; b < num_buckets; ++b) {
+        if (out_labels[b].node_count == 0) continue;
+        const reg_term *best[3] = {NULL, NULL, NULL};
+        float best_score[3] = {0.0f, 0.0f, 0.0f};
+
+        for (size_t i = 0; i < table_cap; ++i) {
+            const reg_term *t = &table[i];
+            if (!t->occupied || t->tf[b] == 0) continue;
+            uint32_t spread = 0;
+            for (size_t k = 0; k < num_buckets; ++k) {
+                if (t->tf[k] > 0) spread++;
+            }
+            if (spread == 0) spread = 1u;
+            float idf = logf(1.0f + (float)total_docs / (1.0f + (float)t->df_docs));
+            float score = (float)t->tf[b] * idf / (float)spread;
+            for (int slot = 0; slot < 3; ++slot) {
+                if (score > best_score[slot]) {
+                    for (int m = 2; m > slot; --m) {
+                        best[m] = best[m - 1];
+                        best_score[m] = best_score[m - 1];
+                    }
+                    best[slot] = t;
+                    best_score[slot] = score;
+                    break;
+                }
+            }
+        }
+
+        if (best[0]) {
+            size_t pos = 0;
+            for (int k = 0; k < 3 && best[k]; ++k) {
+                if (k > 0 && pos + 4u < sizeof(out_labels[b].label)) {
+                    memcpy(out_labels[b].label + pos, " · ", 4u);
+                    pos += 4u;
+                }
+                size_t tl = strlen(best[k]->display);
+                if (pos + tl + 1u >= sizeof(out_labels[b].label)) break;
+                memcpy(out_labels[b].label + pos, best[k]->display, tl);
+                pos += tl;
+            }
+            out_labels[b].label[pos] = '\0';
+        } else {
+            float best_d2 = 1e30f;
+            const char *fb_title = NULL;
+            for (size_t i = 0; i < corpus->node_count; ++i) {
+                if (node_bucket[i] != (uint32_t)b) continue;
+                const td3_chunk_node *cn = &corpus->nodes[i];
+                float dx = cn->pos3d.x - out_labels[b].centroid.x;
+                float dy = cn->pos3d.y - out_labels[b].centroid.y;
+                float dz = cn->pos3d.z - out_labels[b].centroid.z;
+                float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2 && corpus->docs[cn->doc_idx].title) {
+                    best_d2 = d2;
+                    fb_title = corpus->docs[cn->doc_idx].title;
+                }
+            }
+            if (fb_title) {
+                snprintf(out_labels[b].label, sizeof(out_labels[b].label), "%s", fb_title);
+            }
+        }
+    }
+
+    td3_free(table);
+}
+
+size_t td3_corpus_compute_regions(
+    const td3_corpus *corpus,
+    td3_region_label *out_regions,
+    size_t max_regions
+) {
+    if (!corpus || !out_regions || max_regions == 0 || corpus->node_count == 0) return 0;
+    size_t rc = max_regions < TD3_MAX_REGIONS ? max_regions : TD3_MAX_REGIONS;
+    uint32_t *buckets = (uint32_t *)td3_alloc(corpus->node_count * sizeof(uint32_t));
+    for (size_t i = 0; i < corpus->node_count; ++i) {
+        uint32_t c = corpus->nodes[i].cluster_id & (TD3_MAX_REGIONS - 1u);
+        buckets[i] = (c < rc) ? c : UINT32_MAX;
+    }
+    compute_bucket_labels(corpus, buckets, rc, out_regions);
+    for (size_t c = 0; c < rc; ++c) {
+        out_regions[c].cluster_id = (uint32_t)c;
+    }
+    td3_free(buckets);
+    return rc;
+}
+
+static float dist2_vec3(td3_vec3 a, td3_vec3 b) {
+    float dx = a.x - b.x;
+    float dy = a.y - b.y;
+    float dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+size_t td3_corpus_compute_subregions(
+    const td3_corpus *corpus,
+    td3_region_label *out_subs,
+    size_t max_subs
+) {
+    if (!corpus || !out_subs || max_subs == 0 || corpus->node_count == 0) return 0;
+    size_t sc = max_subs < TD3_MAX_SUB_REGIONS ? max_subs : TD3_MAX_SUB_REGIONS;
+    uint32_t *buckets = (uint32_t *)td3_alloc(corpus->node_count * sizeof(uint32_t));
+    for (size_t i = 0; i < corpus->node_count; ++i) buckets[i] = UINT32_MAX;
+
+    size_t *members = (size_t *)td3_alloc(corpus->node_count * sizeof(size_t));
+    uint32_t *assign = (uint32_t *)td3_alloc(corpus->node_count * sizeof(uint32_t));
+
+    for (uint32_t c = 0; c < TD3_MAX_REGIONS; ++c) {
+        uint32_t base_b = c * TD3_SUB_REGIONS_PER_CLUSTER;
+        if (base_b + TD3_SUB_REGIONS_PER_CLUSTER > sc) break;
+
+        size_t mcount = 0;
+        td3_vec3 mean = {0.0f, 0.0f, 0.0f};
+        for (size_t i = 0; i < corpus->node_count; ++i) {
+            if ((corpus->nodes[i].cluster_id & (TD3_MAX_REGIONS - 1u)) == c) {
+                members[mcount++] = i;
+                mean.x += corpus->nodes[i].pos3d.x;
+                mean.y += corpus->nodes[i].pos3d.y;
+                mean.z += corpus->nodes[i].pos3d.z;
+            }
+        }
+        if (mcount < TD3_SUB_REGIONS_PER_CLUSTER) continue;
+
+        float inv = 1.0f / (float)mcount;
+        mean.x *= inv;
+        mean.y *= inv;
+        mean.z *= inv;
+
+        /* Deterministic farthest-point seeding for 3 sub-centroids */
+        td3_vec3 ctr[TD3_SUB_REGIONS_PER_CLUSTER];
+        size_t s0 = 0;
+        float best_d = -1.0f;
+        for (size_t m = 0; m < mcount; ++m) {
+            float d = dist2_vec3(corpus->nodes[members[m]].pos3d, mean);
+            if (d > best_d) { best_d = d; s0 = m; }
+        }
+        ctr[0] = corpus->nodes[members[s0]].pos3d;
+
+        size_t s1 = 0;
+        best_d = -1.0f;
+        for (size_t m = 0; m < mcount; ++m) {
+            float d = dist2_vec3(corpus->nodes[members[m]].pos3d, ctr[0]);
+            if (d > best_d) { best_d = d; s1 = m; }
+        }
+        ctr[1] = corpus->nodes[members[s1]].pos3d;
+
+        size_t s2 = 0;
+        best_d = -1.0f;
+        for (size_t m = 0; m < mcount; ++m) {
+            td3_vec3 p = corpus->nodes[members[m]].pos3d;
+            float d0 = dist2_vec3(p, ctr[0]);
+            float d1 = dist2_vec3(p, ctr[1]);
+            float dm = d0 < d1 ? d0 : d1;
+            if (dm > best_d) { best_d = dm; s2 = m; }
+        }
+        ctr[2] = corpus->nodes[members[s2]].pos3d;
+
+        /* 8 iterations of Lloyd's 3-means */
+        for (int it = 0; it < 8; ++it) {
+            td3_vec3 sum[TD3_SUB_REGIONS_PER_CLUSTER] = {{0}};
+            size_t cnt[TD3_SUB_REGIONS_PER_CLUSTER] = {0};
+            for (size_t m = 0; m < mcount; ++m) {
+                td3_vec3 p = corpus->nodes[members[m]].pos3d;
+                uint32_t best_k = 0;
+                float bd = dist2_vec3(p, ctr[0]);
+                for (uint32_t k = 1u; k < TD3_SUB_REGIONS_PER_CLUSTER; ++k) {
+                    float d = dist2_vec3(p, ctr[k]);
+                    if (d < bd) { bd = d; best_k = k; }
+                }
+                assign[m] = best_k;
+                sum[best_k].x += p.x;
+                sum[best_k].y += p.y;
+                sum[best_k].z += p.z;
+                cnt[best_k]++;
+            }
+            for (uint32_t k = 0; k < TD3_SUB_REGIONS_PER_CLUSTER; ++k) {
+                if (cnt[k] > 0) {
+                    float kin = 1.0f / (float)cnt[k];
+                    ctr[k].x = sum[k].x * kin;
+                    ctr[k].y = sum[k].y * kin;
+                    ctr[k].z = sum[k].z * kin;
+                }
+            }
+        }
+
+        for (size_t m = 0; m < mcount; ++m) {
+            buckets[members[m]] = base_b + assign[m];
+        }
+    }
+
+    td3_free(assign);
+    td3_free(members);
+    compute_bucket_labels(corpus, buckets, sc, out_subs);
+    for (size_t b = 0; b < sc; ++b) {
+        out_subs[b].cluster_id = (uint32_t)(b / TD3_SUB_REGIONS_PER_CLUSTER);
+    }
+    td3_free(buckets);
+    return sc;
+}
+
+static bool ci_contains_span(const char *hay, const char *needle, size_t nlen) {
+    if (!hay || !needle || nlen == 0) return false;
+    size_t hlen = strlen(hay);
+    if (hlen < nlen) return false;
+    for (size_t i = 0; i + nlen <= hlen; ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < nlen; ++j) {
+            if (tolower((unsigned char)hay[i + j]) != tolower((unsigned char)needle[j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+static bool ci_all_words_match(const char *hay, const char *query, size_t qlen) {
+    if (!hay || !query || qlen == 0) return false;
+    size_t i = 0;
+    size_t words = 0;
+    while (i < qlen) {
+        while (i < qlen && isspace((unsigned char)query[i])) i++;
+        if (i >= qlen) break;
+        size_t s = i;
+        while (i < qlen && !isspace((unsigned char)query[i])) i++;
+        if (!ci_contains_span(hay, query + s, i - s)) return false;
+        words++;
+    }
+    return words > 0;
+}
+
+size_t td3_corpus_hybrid_search(
+    const td3_corpus *corpus,
+    const char *query,
+    const float *query_embedding,
+    size_t max_hits,
+    size_t *out_node_idx,
+    float *out_score
+) {
+    if (!corpus || !query || max_hits == 0 || !out_node_idx || !out_score) return 0;
+    while (*query && isspace((unsigned char)*query)) query++;
+    size_t qlen = strlen(query);
+    while (qlen > 0 && isspace((unsigned char)query[qlen - 1u])) qlen--;
+    if (qlen == 0) return 0;
+
+    char qbuf[512];
+    if (qlen >= sizeof(qbuf)) qlen = sizeof(qbuf) - 1u;
+    memcpy(qbuf, query, qlen);
+    qbuf[qlen] = '\0';
+
+    int64_t exact_doc = td3_corpus_resolve_wikilink(corpus, qbuf);
+    bool use_vec = (query_embedding != NULL && corpus->embeddings != NULL && corpus->embed_dim > 0);
+    size_t count = 0;
+
+    for (size_t d = 0; d < corpus->doc_count; ++d) {
+        const td3_doc_entry *de = &corpus->docs[d];
+        if (de->chunk_count == 0 || de->first_chunk >= corpus->node_count) continue;
+
+        float title_boost = 0.0f;
+        bool is_exact = ((int64_t)d == exact_doc) || (de->title && str_eq_ci(de->title, qbuf));
+        if (is_exact) {
+            title_boost = 2.0f;
+        } else if (ci_contains_span(de->title, qbuf, qlen)) {
+            title_boost = 0.55f;
+        } else if (ci_all_words_match(de->title, qbuf, qlen)) {
+            title_boost = 0.35f;
+        }
+
+        float best_doc_score = -1e9f;
+        size_t best_node = de->first_chunk;
+        float best_lex = title_boost;
+
+        size_t end_c = de->first_chunk + de->chunk_count;
+        if (end_c > corpus->node_count) end_c = corpus->node_count;
+        for (size_t ni = de->first_chunk; ni < end_c; ++ni) {
+            const td3_chunk_node *cn = &corpus->nodes[ni];
+            float head_boost = ci_contains_span(cn->heading, qbuf, qlen) ? 0.20f : 0.0f;
+            float lex = title_boost + head_boost;
+            float sim = 0.0f;
+            if (use_vec) {
+                const float *ev = corpus->embeddings + ni * (size_t)corpus->embed_dim;
+                for (uint32_t k = 0; k < corpus->embed_dim; ++k) {
+                    sim += ev[k] * query_embedding[k];
+                }
+            }
+            float score = sim + lex;
+            if (lex > best_lex) best_lex = lex;
+            if (score > best_doc_score) {
+                best_doc_score = score;
+                best_node = ni;
+            }
+        }
+        /* For exact title matches, open at the top of the document */
+        if (is_exact) {
+            best_node = de->first_chunk;
+        }
+        if (!use_vec && best_lex <= 0.0f) continue;
+
+        if (count < max_hits) {
+            size_t p = count++;
+            while (p > 0 && out_score[p - 1u] < best_doc_score) {
+                out_score[p] = out_score[p - 1u];
+                out_node_idx[p] = out_node_idx[p - 1u];
+                p--;
+            }
+            out_score[p] = best_doc_score;
+            out_node_idx[p] = best_node;
+        } else if (best_doc_score > out_score[max_hits - 1u]) {
+            size_t p = max_hits - 1u;
+            while (p > 0 && out_score[p - 1u] < best_doc_score) {
+                out_score[p] = out_score[p - 1u];
+                out_node_idx[p] = out_node_idx[p - 1u];
+                p--;
+            }
+            out_score[p] = best_doc_score;
+            out_node_idx[p] = best_node;
+        }
+    }
+
+    return count;
 }

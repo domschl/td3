@@ -237,6 +237,47 @@ int main(void) {
         remove(tmp_img);
     }
 
+    /* Wide 6-column table fits/clips cleanly within max_width + card padding */
+    const char *tbl_md =
+        "| Yr | Name | Category | Description with longer text | Status | Notes |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| 2026 | Alpha | Core | Verylongunbreakabletokenexceedingcolumn | Done | Extra remarks here |\n";
+    td3_doc *tbldoc = td3_parse_document(tbl_md, strlen(tbl_md), &arena);
+    td3_box *tblroot = td3_layout_document(tbldoc, &fonts, 500.0f, &arena);
+    TD3_ASSERT(tblroot != NULL);
+    size_t tbl_rc = 0, tbl_tc = 0;
+    td3_layout_emit_2d(tblroot, 0.0f, 0.0f, rects, max_r, &tbl_rc, text, max_t, &tbl_tc);
+    TD3_ASSERT(tbl_rc > 0 && tbl_tc > 0);
+    for (size_t i = 0; i < tbl_rc; ++i) {
+        TD3_ASSERT(rects[i].pos.x <= 500.0f + 24.0f + 8.0f);
+    }
+    for (size_t i = 0; i < tbl_tc; ++i) {
+        TD3_ASSERT(text[i].pos.x <= 500.0f + 24.0f + 8.0f);
+    }
+
+    /* Date column must stay on a single line next to a long prose column */
+    const char *date_tbl_md =
+        "| Date | Event |\n"
+        "| --- | --- |\n"
+        "| 1993-01-04 | This is a very long multi-word event description that spans many words and should wrap cleanly inside the second column without starving the date column at all. |\n";
+    td3_doc *dtbl_doc = td3_parse_document(date_tbl_md, strlen(date_tbl_md), &arena);
+    td3_box *dtbl_root = td3_layout_document(dtbl_doc, &fonts, 500.0f, &arena);
+    TD3_ASSERT(dtbl_root != NULL && dtbl_root->first_child != NULL);
+    /* Grid children: row 0 bg? + header cells (0,1) + header rule + row 1 cells (col 0 = date) */
+    const td3_box *date_cell = NULL;
+    for (const td3_box *c = dtbl_root->first_child->first_child; c; c = c->next) {
+        if (c->kind == TD3_BOX_VBOX && c->x < 20.0f && c->y > 10.0f) {
+            date_cell = c;
+            break;
+        }
+    }
+    TD3_ASSERT(date_cell != NULL);
+    if (date_cell) {
+        int line_count = 0;
+        for (const td3_box *l = date_cell->first_child; l; l = l->next) line_count++;
+        TD3_ASSERT_EQ(line_count, 1);
+    }
+
     float root_h = root->height;
 
     td3_free(text);

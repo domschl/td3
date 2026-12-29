@@ -83,4 +83,39 @@ void td3_corpus_apply_autolinks(
 /* Read [byte_start, byte_end) strictly read-only; caller frees with td3_free() */
 char *td3_corpus_read_chunk_text(const td3_corpus *corpus, size_t node_idx, size_t *out_len);
 
+#define TD3_MAX_REGIONS             8u
+#define TD3_SUB_REGIONS_PER_CLUSTER 3u
+#define TD3_MAX_SUB_REGIONS         (TD3_MAX_REGIONS * TD3_SUB_REGIONS_PER_CLUSTER)
+
+typedef struct td3_region_label {
+    uint32_t cluster_id;
+    size_t node_count;
+    td3_vec3 centroid;
+    char label[128];
+} td3_region_label;
+
+/* Compute c-TF-IDF region captions and 3D centroids for each cluster */
+size_t td3_corpus_compute_regions(
+    const td3_corpus *corpus,
+    td3_region_label *out_regions,
+    size_t max_regions
+);
+
+/* Split each cluster into 3 spatial sub-clusters with c-TF-IDF captions (inheriting parent cluster_id) */
+size_t td3_corpus_compute_subregions(
+    const td3_corpus *corpus,
+    td3_region_label *out_subs,
+    size_t max_subs
+);
+
+/* Hybrid lexical (exact/substring/all-words title & heading) + semantic search, unique by doc */
+size_t td3_corpus_hybrid_search(
+    const td3_corpus *corpus,
+    const char *query,
+    const float *query_embedding,
+    size_t max_hits,
+    size_t *out_node_idx,
+    float *out_score
+);
+
 #endif /* TD3_CORPUS_H */

@@ -22,6 +22,7 @@ typedef struct td3_wl_input {
     bool key_backspace;
     bool key_escape;
     bool key_space;
+    bool key_l;
     bool nav_up, nav_down, nav_left, nav_right;
     bool click_event;
     bool double_click;

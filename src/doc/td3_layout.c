@@ -1189,24 +1189,89 @@ static td3_box *layout_block(
             if (blk->table_rows == 0 || blk->table_cols == 0) {
                 return make_glue(arena, 0.0f, 0.0f, 0.0f);
             }
-            td3_box **cells = (td3_box **)td3_arena_alloc(
-                arena, blk->table_rows * blk->table_cols * sizeof(*cells), _Alignof(td3_box *));
-            for (size_t r = 0; r < blk->table_rows; ++r) {
-                for (size_t c = 0; c < blk->table_cols; ++c) {
-                    const td3_table_cell *tc = &blk->table_cells[r * blk->table_cols + c];
+            size_t rows = blk->table_rows;
+            size_t cols = blk->table_cols;
+            bool compact = (cols >= 5u);
+            td3_font_id cell_fid = compact ? TD3_FONT_MATH_SCRIPT : TD3_FONT_BODY;
+            float col_gap = compact ? 8.0f : 12.0f;
+            float pad_x = compact ? 5.0f : 7.0f;
+            float overhead = (float)cols * (2.0f * pad_x) + (cols > 1u ? (float)(cols - 1u) * col_gap : 0.0f);
+            float avail_w = max_width - overhead;
+            if (avail_w < 40.0f) avail_w = 40.0f;
+
+            float *min_w = (float *)td3_arena_alloc(arena, cols * sizeof(float), _Alignof(float));
+            float *nat_w = (float *)td3_arena_alloc(arena, cols * sizeof(float), _Alignof(float));
+            float *col_w = (float *)td3_arena_alloc(arena, cols * sizeof(float), _Alignof(float));
+            for (size_t c = 0; c < cols; ++c) {
+                min_w[c] = 24.0f;
+                nat_w[c] = 24.0f;
+            }
+
+            /* Pass 1: measure longest single token (min_w) and full unwrapped width (nat_w) per column */
+            for (size_t r = 0; r < rows; ++r) {
+                for (size_t c = 0; c < cols; ++c) {
+                    const td3_table_cell *tc = &blk->table_cells[r * cols + c];
                     flow_list fl = {0};
-                    float col_w = max_width / (float)blk->table_cols;
-                    collect_inlines(&fl, arena, fonts, tc->inlines, TD3_FONT_BODY, col_w,
+                    collect_inlines(&fl, arena, fonts, tc->inlines, cell_fid, avail_w,
                                     (r == 0) ? COL_HEADING : COL_TEXT, false, base_dir, root_dir);
-                    td3_box *cb = wrap_flow(&fl, col_w, 4.0f, arena);
+                    float wsum = 0.0f;
+                    for (size_t k = 0; k < fl.count; ++k) {
+                        const td3_box *it = fl.items[k];
+                        wsum += it->width;
+                        if (it->kind != TD3_BOX_GLUE) {
+                            float tok_w = it->width;
+                            if (tok_w > 130.0f) tok_w = 130.0f;
+                            if (tok_w > min_w[c]) min_w[c] = tok_w;
+                        }
+                    }
+                    if (wsum > nat_w[c]) nat_w[c] = wsum;
+                    if (nat_w[c] < min_w[c]) nat_w[c] = min_w[c];
+                }
+            }
+
+            /* Allocate min_w first (keeps dates/words intact), then distribute surplus proportionally */
+            float total_nat = 0.0f;
+            float total_min = 0.0f;
+            for (size_t c = 0; c < cols; ++c) {
+                total_nat += nat_w[c];
+                total_min += min_w[c];
+            }
+            if (total_nat <= avail_w) {
+                for (size_t c = 0; c < cols; ++c) col_w[c] = nat_w[c];
+            } else if (total_min >= avail_w) {
+                for (size_t c = 0; c < cols; ++c) {
+                    col_w[c] = (total_min > 0.0f) ? (avail_w * (min_w[c] / total_min)) : (avail_w / (float)cols);
+                }
+            } else {
+                float surplus = avail_w - total_min;
+                float extra_nat = 0.0f;
+                for (size_t c = 0; c < cols; ++c) {
+                    extra_nat += (nat_w[c] - min_w[c]);
+                }
+                for (size_t c = 0; c < cols; ++c) {
+                    float ex = nat_w[c] - min_w[c];
+                    col_w[c] = min_w[c] + ((extra_nat > 0.0f) ? (surplus * (ex / extra_nat)) : 0.0f);
+                }
+            }
+
+            /* Pass 2: wrap each cell inside its assigned column width */
+            td3_box **cells = (td3_box **)td3_arena_alloc(
+                arena, rows * cols * sizeof(*cells), _Alignof(td3_box *));
+            for (size_t r = 0; r < rows; ++r) {
+                for (size_t c = 0; c < cols; ++c) {
+                    const td3_table_cell *tc = &blk->table_cells[r * cols + c];
+                    flow_list fl = {0};
+                    collect_inlines(&fl, arena, fonts, tc->inlines, cell_fid, col_w[c],
+                                    (r == 0) ? COL_HEADING : COL_TEXT, false, base_dir, root_dir);
+                    td3_box *cb = wrap_flow(&fl, col_w[c], 4.0f, arena);
                     cb->has_source = true;
                     cb->byte_start = tc->byte_start;
                     cb->byte_end = tc->byte_end;
-                    cells[r * blk->table_cols + c] = cb;
+                    cells[r * cols + c] = cb;
                 }
             }
-            td3_box *g = build_grid(arena, cells, blk->table_rows, blk->table_cols,
-                                    blk->table_aligns, 14.0f, 0.0f, 8.0f, 6.0f, true);
+            td3_box *g = build_grid(arena, cells, rows, cols,
+                                    blk->table_aligns, col_gap, 0.0f, pad_x, 5.0f, true);
             float th = g->height + g->depth;
             g->height = th;
             g->depth = 0.0f;
@@ -1365,8 +1430,16 @@ static void emit_box(const emit_ctx *ctx, const td3_box *b, float px, float py, 
                 if (bot > vh) bot = vh;
             }
             if (bot > top) {
-                emit_quad_rect(ctx, x - b->bg_pad_x, top - b->bg_pad_y,
-                               x + b->width + b->bg_pad_x, bot + b->bg_pad_y, b->bg_color, bg_layer);
+                float rx0 = x - b->bg_pad_x;
+                float rx1 = x + b->width + b->bg_pad_x;
+                if (depth > 0 && ctx->max_local_x > 0.0f) {
+                    if (rx0 >= ctx->max_local_x) rx1 = rx0;
+                    else if (rx1 > ctx->max_local_x) rx1 = ctx->max_local_x;
+                }
+                if (rx1 > rx0) {
+                    emit_quad_rect(ctx, rx0, top - b->bg_pad_y,
+                                   rx1, bot + b->bg_pad_y, b->bg_color, bg_layer);
+                }
             }
         }
     }
@@ -1445,7 +1518,14 @@ static void emit_box(const emit_ctx *ctx, const td3_box *b, float px, float py, 
             float vh = ctx->max_local_y - ctx->min_local_y;
             if (top < 0.0f || bot > vh) return;
         }
-        emit_quad_rect(ctx, x, top, x + b->width, bot, b->color, 2.0f);
+        float rx1 = x + b->width;
+        if (ctx->max_local_x > 0.0f) {
+            if (x >= ctx->max_local_x) return;
+            if (rx1 > ctx->max_local_x) rx1 = ctx->max_local_x;
+        }
+        if (rx1 > x) {
+            emit_quad_rect(ctx, x, top, rx1, bot, b->color, 2.0f);
+        }
         return;
     }
 
@@ -1461,8 +1541,8 @@ static void emit_box(const emit_ctx *ctx, const td3_box *b, float px, float py, 
             if (*ctx->text_count + 6 > ctx->max_text) break;
             float gx0 = x + sg->x;
             float gy0 = base_y + sg->y;
-            if (ctx->max_local_x > 0.0f && gx0 >= ctx->max_local_x) continue;
             float gx1 = gx0 + sg->w;
+            if (ctx->max_local_x > 0.0f && (gx0 >= ctx->max_local_x || gx1 > ctx->max_local_x + 4.0f)) continue;
             float gy1 = gy0 + sg->h;
             if (ctx->max_local_y > 0.0f && (gy0 < 0.0f || gy1 > vh)) continue;
             td3_vec3 p0 = map_pt(ctx, gx0, gy0, 3.0f);
@@ -1480,7 +1560,11 @@ static void emit_box(const emit_ctx *ctx, const td3_box *b, float px, float py, 
         }
         if (b->strike) {
             float sy = base_y - b->height * 0.35f;
-            emit_quad_rect(ctx, x, sy, x + b->width, sy + 1.5f, b->color, 2.0f);
+            float rx1 = x + b->width;
+            if (ctx->max_local_x > 0.0f && rx1 > ctx->max_local_x) rx1 = ctx->max_local_x;
+            if (rx1 > x) {
+                emit_quad_rect(ctx, x, sy, rx1, sy + 1.5f, b->color, 2.0f);
+            }
         }
         return;
     }
