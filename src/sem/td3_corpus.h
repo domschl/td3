@@ -79,6 +79,12 @@ int64_t td3_corpus_add_doc(
     td3_vec3 initial_pos,
     uint32_t initial_cluster
 );
+bool td3_corpus_refresh_doc(
+    td3_corpus *corpus,
+    int64_t doc_idx,
+    const char *content,
+    size_t content_len
+);
 int64_t td3_corpus_resolve_wikilink(const td3_corpus *corpus, const char *target);
 
 /* Rewrite plain-text spans matching corpus document titles (longest-to-shortest) into TD3_INL_WIKILINK */

@@ -1,5 +1,6 @@
 #include "core/td3_mem.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,8 +13,8 @@ typedef struct td3_alloc_header {
     size_t size;
 } td3_alloc_header;
 
-static size_t g_live_allocs = 0;
-static size_t g_live_bytes = 0;
+static _Atomic size_t g_live_allocs = 0;
+static _Atomic size_t g_live_bytes = 0;
 
 static void td3_mem_panic(const char *msg) {
     fprintf(stderr, "td3_mem fatal: %s\n", msg);
@@ -39,8 +40,8 @@ void *td3_alloc(size_t size) {
     }
     hdr->magic = TD3_MEM_MAGIC;
     hdr->size = size;
-    g_live_allocs++;
-    g_live_bytes += size;
+    atomic_fetch_add_explicit(&g_live_allocs, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_live_bytes, size, memory_order_relaxed);
     return (void *)(hdr + 1);
 }
 
@@ -77,9 +78,9 @@ void *td3_realloc(void *ptr, size_t new_size) {
     new_hdr->magic = TD3_MEM_MAGIC;
     new_hdr->size = new_size;
     if (new_size >= old_size) {
-        g_live_bytes += (new_size - old_size);
+        atomic_fetch_add_explicit(&g_live_bytes, new_size - old_size, memory_order_relaxed);
     } else {
-        g_live_bytes -= (old_size - new_size);
+        atomic_fetch_sub_explicit(&g_live_bytes, old_size - new_size, memory_order_relaxed);
     }
     return (void *)(new_hdr + 1);
 }
@@ -90,17 +91,17 @@ void td3_free(void *ptr) {
     }
     td3_alloc_header *hdr = td3_header_from_ptr(ptr);
     hdr->magic = 0;
-    g_live_allocs--;
-    g_live_bytes -= hdr->size;
+    atomic_fetch_sub_explicit(&g_live_allocs, 1u, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&g_live_bytes, hdr->size, memory_order_relaxed);
     free(hdr);
 }
 
 size_t td3_mem_live_allocs(void) {
-    return g_live_allocs;
+    return atomic_load_explicit(&g_live_allocs, memory_order_relaxed);
 }
 
 size_t td3_mem_live_bytes(void) {
-    return g_live_bytes;
+    return atomic_load_explicit(&g_live_bytes, memory_order_relaxed);
 }
 
 static size_t align_up(size_t value, size_t align) {

@@ -519,6 +519,77 @@ int64_t td3_corpus_add_doc(
     return (int64_t)doc_idx;
 }
 
+bool td3_corpus_refresh_doc(
+    td3_corpus *corpus,
+    int64_t doc_idx,
+    const char *content,
+    size_t content_len
+) {
+    if (!corpus || doc_idx < 0 || (size_t)doc_idx >= corpus->doc_count) return false;
+    if (!content) content = "";
+
+    td3_doc_entry *e = &corpus->docs[doc_idx];
+    uint64_t new_hash = td3_fnv1a_64(content, content_len);
+    e->content_hash = new_hash;
+    if (e->first_chunk < corpus->node_count) {
+        corpus->nodes[e->first_chunk].chunk_hash = new_hash;
+        if (e->chunk_count == 1u) {
+            corpus->nodes[e->first_chunk].byte_end = (uint32_t)content_len;
+        }
+    }
+
+    td3_arena scratch;
+    td3_arena_init(&scratch, 32u * 1024u);
+    td3_doc *parsed = td3_parse_document(content, content_len, &scratch);
+
+    bool title_changed = false;
+    bool map_dirty = false;
+    if (parsed) {
+        char heading_buf[256] = {0};
+        const char *new_title = parsed->frontmatter.title;
+        if (!new_title || !new_title[0]) {
+            for (const td3_block *b = parsed->first_block; b; b = b->next) {
+                if (b->kind == TD3_BLK_HEADING && b->inlines) {
+                    size_t w = 0;
+                    for (const td3_inline *inl = b->inlines; inl && w + 1u < sizeof(heading_buf); inl = inl->next) {
+                        if (inl->text && inl->text_len > 0) {
+                            size_t cp = inl->text_len;
+                            if (w + cp >= sizeof(heading_buf)) cp = sizeof(heading_buf) - 1u - w;
+                            memcpy(heading_buf + w, inl->text, cp);
+                            w += cp;
+                        }
+                    }
+                    heading_buf[w] = '\0';
+                    if (w > 0) new_title = heading_buf;
+                    break;
+                }
+            }
+        }
+        if (new_title && new_title[0]) {
+            if (!e->title || strcmp(e->title, new_title) != 0) {
+                e->title = arena_dup_slice(&corpus->arena, new_title, strlen(new_title));
+                if (e->first_chunk < corpus->node_count) {
+                    corpus->nodes[e->first_chunk].heading = e->title;
+                }
+                title_changed = true;
+                map_dirty = true;
+            }
+        }
+        if (parsed->frontmatter.uuid && parsed->frontmatter.uuid[0]) {
+            if (!e->uuid || strcmp(e->uuid, parsed->frontmatter.uuid) != 0) {
+                e->uuid = arena_dup_slice(&corpus->arena, parsed->frontmatter.uuid,
+                                          strlen(parsed->frontmatter.uuid));
+                map_dirty = true;
+            }
+        }
+    }
+    if (map_dirty) {
+        corpus_rebuild_maps(corpus);
+    }
+    td3_arena_destroy(&scratch);
+    return title_changed;
+}
+
 void td3_corpus_destroy(td3_corpus *corpus) {
     if (!corpus) return;
     td3_free(corpus->uuid_map);

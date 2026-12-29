@@ -13,6 +13,7 @@
 
 #include <ctype.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -429,6 +430,123 @@ static void cloud_doc_cache_invalidate(cloud_doc_slot *slots, size_t count, int6
             slots[i].doc = NULL;
             break;
         }
+    }
+}
+
+static size_t utf8_safe_trim(const char *s, size_t max_len);
+
+typedef struct reembed_job {
+    pthread_t thread;
+    pthread_mutex_t mu;
+    bool thread_active;
+    bool done;
+    bool ok;
+    int64_t doc_idx;
+    size_t node_idx;
+    td3_embed_provider *embedder;
+    char *text;
+    size_t text_len;
+    float *vec;
+    uint32_t dim;
+} reembed_job;
+
+static void reembed_job_init(reembed_job *j) {
+    memset(j, 0, sizeof(*j));
+    pthread_mutex_init(&j->mu, NULL);
+    j->doc_idx = -1;
+}
+
+static void reembed_job_finish(reembed_job *j) {
+    if (j->thread_active) {
+        pthread_join(j->thread, NULL);
+        j->thread_active = false;
+    }
+    td3_free(j->text);
+    td3_free(j->vec);
+    j->text = NULL;
+    j->vec = NULL;
+    j->text_len = 0;
+    j->done = false;
+    j->ok = false;
+}
+
+static void reembed_job_destroy(reembed_job *j) {
+    reembed_job_finish(j);
+    pthread_mutex_destroy(&j->mu);
+}
+
+static void *reembed_worker_fn(void *arg) {
+    reembed_job *j = (reembed_job *)arg;
+    const char *texts[1] = {j->text};
+    size_t lens[1] = {j->text_len};
+    uint32_t dim = j->dim;
+    bool ok = td3_embed_batch(j->embedder, texts, lens, 1u, j->vec, &dim);
+    pthread_mutex_lock(&j->mu);
+    j->ok = ok && (dim == j->dim);
+    j->done = true;
+    pthread_mutex_unlock(&j->mu);
+    return NULL;
+}
+
+static void reembed_job_start(
+    reembed_job *j,
+    td3_embed_provider *embedder,
+    int64_t doc_idx,
+    size_t node_idx,
+    uint32_t dim,
+    const char *text,
+    size_t text_len
+) {
+    if (!j || !embedder || dim == 0 || !text) return;
+    reembed_job_finish(j);
+    size_t clen = text_len > 2400u ? utf8_safe_trim(text, 2400u) : text_len;
+    j->text = (char *)td3_alloc(clen + 1u);
+    if (clen > 0) memcpy(j->text, text, clen);
+    j->text[clen] = '\0';
+    j->text_len = clen;
+    j->vec = (float *)td3_calloc(dim, sizeof(float));
+    j->dim = dim;
+    j->doc_idx = doc_idx;
+    j->node_idx = node_idx;
+    j->embedder = embedder;
+    j->done = false;
+    j->ok = false;
+    if (pthread_create(&j->thread, NULL, reembed_worker_fn, j) == 0) {
+        j->thread_active = true;
+    } else {
+        td3_free(j->text);
+        td3_free(j->vec);
+        j->text = NULL;
+        j->vec = NULL;
+    }
+}
+
+static void editor_post_save_live_update(
+    td3_editor *ed,
+    td3_corpus *corpus,
+    td3_embed_provider *embedder,
+    reembed_job *reembed,
+    td3_file_tree **io_file_tree,
+    int32_t **io_tree_rows,
+    int32_t *io_tree_cursor
+) {
+    if (!ed || !corpus || ed->doc_idx < 0 || (size_t)ed->doc_idx >= corpus->doc_count) return;
+    bool title_changed = td3_corpus_refresh_doc(corpus, ed->doc_idx, ed->text, ed->len);
+    if (title_changed && io_file_tree && io_tree_rows) {
+        td3_file_tree_destroy(*io_file_tree);
+        *io_file_tree = td3_file_tree_build(corpus);
+        td3_free(*io_tree_rows);
+        *io_tree_rows = (*io_file_tree && (*io_file_tree)->node_count > 0)
+            ? (int32_t *)td3_alloc((*io_file_tree)->node_count * sizeof(int32_t)) : NULL;
+        if (*io_file_tree && io_tree_cursor) {
+            int32_t rev = td3_file_tree_reveal_doc(*io_file_tree, ed->doc_idx);
+            if (rev >= 0) *io_tree_cursor = rev;
+        }
+    }
+    if (embedder && corpus->embeddings && corpus->embed_dim > 0) {
+        reembed_job_start(reembed, embedder, ed->doc_idx,
+                          corpus->docs[ed->doc_idx].first_chunk,
+                          corpus->embed_dim, ed->text, ed->len);
     }
 }
 
@@ -1195,6 +1313,14 @@ int main(int argc, char **argv) {
     char hud_notice[128] = {0};
     double hud_notice_until = 0.0;
 
+    reembed_job reembed;
+    reembed_job_init(&reembed);
+    bool glide_active = false;
+    size_t glide_node = 0;
+    td3_vec3 glide_from = {0.0f, 0.0f, 0.0f};
+    td3_vec3 glide_to = {0.0f, 0.0f, 0.0f};
+    float glide_t = 0.0f;
+
     uint64_t frame_num = 0;
     double last_t = now_sec();
     double fps_t = last_t;
@@ -1265,6 +1391,74 @@ int main(int argc, char **argv) {
         }
         uint32_t right_w = fb_w > split_x ? (fb_w - split_x) : 1u;
         float right_aspect = (float)right_w / (float)fb_h;
+
+        /* Poll background re-embedding job & advance smooth 3D cloud glide */
+        if (corpus && reembed.thread_active) {
+            bool finished = false;
+            pthread_mutex_lock(&reembed.mu);
+            finished = reembed.done;
+            pthread_mutex_unlock(&reembed.mu);
+            if (finished) {
+                bool ok = reembed.ok;
+                size_t ni = reembed.node_idx;
+                if (ok && ni < corpus->node_count && corpus->embeddings && reembed.dim == corpus->embed_dim) {
+                    memcpy(corpus->embeddings + ni * (size_t)reembed.dim,
+                           reembed.vec, (size_t)reembed.dim * sizeof(float));
+                    td3_vec3 old_pos = corpus->nodes[ni].pos3d;
+                    bool *amask = (bool *)td3_calloc(corpus->node_count, sizeof(bool));
+                    td3_vec3 *pos = (td3_vec3 *)td3_alloc(corpus->node_count * sizeof(td3_vec3));
+                    uint32_t *cls = (uint32_t *)td3_alloc(corpus->node_count * sizeof(uint32_t));
+                    for (size_t i = 0; i < corpus->node_count; ++i) {
+                        amask[i] = (i != ni);
+                        pos[i] = corpus->nodes[i].pos3d;
+                        cls[i] = corpus->nodes[i].cluster_id;
+                    }
+                    td3_umap_place_incremental(corpus->embeddings, corpus->node_count,
+                                               corpus->embed_dim, amask, 15u, pos, cls);
+                    td3_vec3 target_pos = pos[ni];
+                    uint32_t target_cls = cls[ni];
+                    td3_free(cls);
+                    td3_free(pos);
+                    td3_free(amask);
+
+                    /* Persist final target position to cache immediately, then glide visually */
+                    corpus->nodes[ni].pos3d = target_pos;
+                    corpus->nodes[ni].cluster_id = target_cls;
+                    (void)td3_cache_save(cache_path, corpus);
+                    float move_d = td3_vec3_len(td3_vec3_sub(target_pos, old_pos));
+                    if (move_d > 0.05f) {
+                        corpus->nodes[ni].pos3d = old_pos;
+                        glide_active = true;
+                        glide_node = ni;
+                        glide_from = old_pos;
+                        glide_to = target_pos;
+                        glide_t = 0.0f;
+                        snprintf(hud_notice, sizeof(hud_notice), "Re-embedded & moved in cloud!");
+                    } else {
+                        snprintf(hud_notice, sizeof(hud_notice), "Re-embedded!");
+                    }
+                    hud_notice_until = now + 2.5;
+                }
+                reembed_job_finish(&reembed);
+            }
+        }
+        if (corpus && glide_active && glide_node < corpus->node_count) {
+            glide_t += dt / 0.8f;
+            if (glide_t >= 1.0f) {
+                glide_t = 1.0f;
+                glide_active = false;
+            }
+            float et = glide_t * glide_t * (3.0f - 2.0f * glide_t);
+            td3_vec3 prev_p = corpus->nodes[glide_node].pos3d;
+            td3_vec3 next_p = vec3_lerp(glide_from, glide_to, et);
+            td3_vec3 delta = td3_vec3_sub(next_p, prev_p);
+            corpus->nodes[glide_node].pos3d = next_p;
+            if (focus_mode && focus_center_node == (int64_t)glide_node) {
+                fly_cam.pos = td3_vec3_add(fly_cam.pos, delta);
+                auto_look_at = td3_vec3_add(auto_look_at, delta);
+                auto_goal_pos = td3_vec3_add(auto_goal_pos, delta);
+            }
+        }
 
         td3_wl_input in;
         td3_wl_consume_input(wl, &in);
@@ -1461,7 +1655,10 @@ int main(int argc, char **argv) {
                 size_t prev_cur = editor.cursor;
                 uint64_t prev_rev = editor.revision;
                 if (in.key_ctrl_s) {
-                    editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
+                    if (editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until)) {
+                        editor_post_save_live_update(&editor, corpus, embedder, &reembed,
+                                                     &file_tree, &tree_rows, &tree_cursor_node);
+                    }
                 }
                 if (in.key_ctrl_z) td3_editor_undo(&editor);
                 if (in.key_ctrl_y) td3_editor_redo(&editor);
@@ -1707,7 +1904,10 @@ int main(int argc, char **argv) {
                 }
             }
             if (in.key_ctrl_s && editor.loaded && editor.dirty) {
-                editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
+                if (editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until)) {
+                    editor_post_save_live_update(&editor, corpus, embedder, &reembed,
+                                                 &file_tree, &tree_rows, &tree_cursor_node);
+                }
             }
             if (in.key_ctrl_n && corpus) {
                 resolve_target_folder(corpus, file_tree, tree_cursor_node, selected_node,
@@ -3196,18 +3396,28 @@ int main(int argc, char **argv) {
                 if (edit_mode) {
                     const char *dirty_mark = editor.dirty ? " *" : "";
                     const char *saved_msg = (now < save_flash_until) ? "  [Saved!]" : "";
+                    const char *ntc = (now < hud_notice_until && hud_notice[0]) ? hud_notice : "";
                     snprintf(status, sizeof(status),
-                             "td3  |  %.0f FPS  |  %s%s [Edit]%s  |  Ctrl+S: Save  Ctrl+Z/Y: Undo/Redo  Ctrl+C/X/V: Clipboard  Esc: Done",
-                             fps_val, sel_title, dirty_mark, saved_msg);
+                             "td3  |  %.0f FPS  |  %s%s [Edit]%s%s%s  |  Ctrl+S: Save  Ctrl+Z/Y: Undo/Redo  Ctrl+C/X/V: Clip  Esc: Done",
+                             fps_val, sel_title, dirty_mark, saved_msg, ntc[0] ? "  [" : "", ntc[0] ? ntc : "");
+                    if (ntc[0]) {
+                        size_t sl = strlen(status);
+                        if (sl + 1u < sizeof(status)) { status[sl] = ']'; status[sl + 1u] = '\0'; }
+                    }
                 } else if (locked_mode) {
                     const char *dirty_mark = (editor.loaded && editor.dirty &&
                                               focus_center_node >= 0 &&
                                               (int64_t)corpus->nodes[focus_center_node].doc_idx == editor.doc_idx)
                         ? " * [Modified - Ctrl+S]" : "";
                     const char *saved_msg = (now < save_flash_until) ? "  [Saved!]" : "";
+                    const char *ntc = (now < hud_notice_until && hud_notice[0]) ? hud_notice : "";
                     snprintf(status, sizeof(status),
-                             "td3  |  %.0f FPS  |  %s [Locked]%s%s  |  i/Click: Edit  Wheel/W/S: Scroll  Backspace: Back  Esc: Unlock",
-                             fps_val, sel_title, dirty_mark, saved_msg);
+                             "td3  |  %.0f FPS  |  %s [Locked]%s%s%s%s  |  i/Click: Edit  Wheel/W/S: Scroll  Backspace: Back  Esc: Unlock",
+                             fps_val, sel_title, dirty_mark, saved_msg, ntc[0] ? "  [" : "", ntc[0] ? ntc : "");
+                    if (ntc[0]) {
+                        size_t sl = strlen(status);
+                        if (sl + 1u < sizeof(status)) { status[sl] = ']'; status[sl + 1u] = '\0'; }
+                    }
                 } else if (focus_mode) {
                     snprintf(status, sizeof(status),
                              "td3  |  %.0f FPS  |  %s [Focus]  |  Alt+WASD/Arrows: Select  Enter: Center/Lock  Click [[link]]: Jump  Space/Esc: Exit",
@@ -3309,6 +3519,7 @@ int main(int argc, char **argv) {
     if (editor.loaded && editor.dirty) {
         editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now_sec(), NULL);
     }
+    reembed_job_destroy(&reembed);
     td3_arena_destroy(&edit_arena);
     td3_editor_destroy(&editor);
     td3_free(search_doc_mask);

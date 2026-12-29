@@ -1,15 +1,15 @@
 # td3
 
-A minimal-dependency C11 native Linux **Wayland + Vulkan** viewer for GitHub Flavored Markdown + LaTeX math and an interactive **3D embedding-space document cloud**. See [plan/vision.md](plan/vision.md) for the full design and roadmap.
+A minimal-dependency C11 native Linux **Wayland + Vulkan** viewer, Live-Preview editor, and interactive **3D embedding-space document cloud** for GitHub Flavored Markdown + LaTeX math. See [plan/vision.md](plan/vision.md) for the full design and roadmap.
 
 ## Status
 
-- **Phase 0 (Done):** Native Wayland + Vulkan shell, FreeType / HarfBuzz / fontconfig glyph atlas, allocator/arena guards, CTest suite.
-- **Phase 1 (Done):** Custom GFM + LaTeX parser (no HTML rendering), unified `VBOX` / `HBOX` / `GRID` box-model layout, 2D/3D single-document viewer.
-- **Phase 2 (Done):** Read-only corpus indexer, `llama-server` embeddings client (with `--mock-embed` offline mode), binary cache in `~/.cache/td3/`, UMAP 3D cloud, concave Focus Dome + Locked 3D reader, wikilink jumping, local PNG/JPEG images, multi-script serif typography, semantic/title search, and 6-DoF fly camera.
-- **Phase 3a (Done):** In-3D line-level Live-Preview Markdown editor (caret, selection, undo/redo, Wayland IME preedit, clipboard, click-to-cursor, and atomic `Ctrl+S` save).
-- **Phase 3b (Done):** New document (`Ctrl+N`) and folder (`Ctrl+Shift+N`) creation with optional frontmatter template (`~/.config/td3/template.md` or `--template <path>`), immediate incremental embedding + differential UMAP placement, and live tree refresh.
-- **Phase 3c (Planned):** Background incremental re-embedding & cloud update on save.
+- **Phase 0 (Done):** Native Wayland + Vulkan shell, HiDPI fractional scaling, FreeType / HarfBuzz / fontconfig glyph atlas, allocator/arena guards, CTest suite.
+- **Phase 1 (Done):** Custom GFM + LaTeX parser (no HTML rendering), unified `VBOX` / `HBOX` / `GRID` box-model layout, vector-drawn scalable math symbols, 2D/3D single-document viewer.
+- **Phase 2 (Done):** Read-only corpus indexer, `llama-server` embeddings client (with `--mock-embed` offline mode), binary cache in `~/.cache/td3/`, UMAP 3D cloud, hierarchical c-TF-IDF 3D region captions, starfield corridor flight, concave Focus Dome + Locked 3D reader, wikilinks & auto-links, local PNG/JPEG images, multi-script serif typography, hybrid lexical + semantic search, HiDPI folder/file tree sidebar, and 6-DoF fly camera.
+- **Phase 3 (Done):** In-3D line-level Live-Preview Markdown editor (UTF-8, undo/redo, selection, Wayland clipboard, XKB Compose + `text-input-v3` IME, click-to-cursor, atomic `Ctrl+S` save) and new note (`Ctrl+N`) / folder (`Ctrl+Shift+N`) creation with optional frontmatter template.
+- **Phase 4 (Done):** Differential (incremental) UMAP placement on startup and live background re-embedding on `Ctrl+S` save with smooth 3D glide, Focus Dome neighbor updates, and cache/sidebar/wikilink refresh.
+- **Phase 5 (Future Extensions):** Optional in-process embedding backend (`llama.cpp`/`ggml`), multi-document 3D workspaces, sidebar rename/delete.
 
 ## Dependencies
 
@@ -19,6 +19,7 @@ A minimal-dependency C11 native Linux **Wayland + Vulkan** viewer for GitHub Fla
 - `freetype2`, `harfbuzz`, `fontconfig`
 - `libpng`, `libjpeg`
 - Optional: local `llama-server` (default `http://localhost:8180`) for real embeddings
+- Optional: `wl-copy` / `wl-paste` for system clipboard integration (falls back to internal clipboard)
 
 ## Build & Test
 
@@ -44,7 +45,20 @@ Single document (or built-in showcase when no file is given):
 ./build/debug-asan/td3 --dir ~/Wiki [--template ~/.config/td3/template.md] [--max-docs N] [--mock-embed] [--relayout] [--host H] [--port P] [--model M]
 ```
 
+### New-Note Template
+
+When creating a new note (`Ctrl+N`), `td3` loads `~/.config/td3/template.md` (or `--template <path>`) and expands:
+
+- `{{rel-path}}` — folder path relative to the corpus root
+- `{{timestamp}}` — local ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS+HH:MM`)
+- `{{uuid}}` — generated RFC 4122 UUID v4
+- `{{title}}` — note filename without `.md`
+
+If no template file exists, `td3` falls back to `# <title>`.
+
 ## Controls
+
+### 3D Navigation
 
 Camera control keys use physical keycodes (layout-independent across QWERTY/QWERTZ/AZERTY).
 
@@ -57,20 +71,36 @@ Camera control keys use physical keycodes (layout-independent across QWERTY/QWER
 | Mouse drag | Look (`Alt`+drag to orbit selected node) |
 | Middle / right drag | Pan |
 | Scroll | Zoom (or scroll document in Locked mode) |
-| `PageUp` / `PageDown` (or `W` / `S`) | Scroll locked 3D document |
-| `/` | Search corpus & filter open file tree (supports Compose/IME; `Enter` for semantic search, `Esc` to clear) |
+| `L` | Toggle 3D region captions |
+| `Esc` | Exit edit / clear search / unlock / exit Focus / pull back / quit |
+
+### Focus, Reading & Search
+
+| Input | Action |
+| :--- | :--- |
 | `Space` | Toggle Focus Dome mode (centers main doc with neighbor sphere) |
 | `Alt` + `WASD` / Arrows | Select document on the concave Focus sphere |
 | `Enter` | Center selected doc / lock onto center doc for 3D scrolling |
-| `i` or click text (Locked mode) | Enter Live-Preview edit mode at cursor (`Ctrl+S` save, `Ctrl+Z`/`Y` undo/redo, `Ctrl+C`/`X`/`V` clipboard, `Esc` exit edit) |
-| `Ctrl+N` / `Ctrl+Shift+N` | Create new Markdown note (from template) / new folder in active sidebar directory |
 | Double-click | Focus and lock onto document for 3D reading |
-| Click `[[wikilink]]` | Jump to linked document |
+| `PageUp` / `PageDown` (or `W` / `S`) | Scroll locked 3D document |
+| Click `[[wikilink]]` | Jump to linked document (clicking elsewhere clears active search filter) |
 | `Backspace` | Return to previous document (wikilink history) |
+| `/` | Search corpus & filter open file tree (supports Compose/IME; `Enter` for semantic search, `Esc` to clear) |
 | `Tab` | Toggle folder/file tree sidebar (cloud mode) or 2D/3D view (single-file) |
 | Arrows (sidebar open) | Navigate tree (`Up`/`Down` move, `Right` expand/open, `Left` collapse/parent, `Enter` toggle/focus) |
-| `L` | Toggle 3D region captions |
-| `Esc` | Unlock / exit Focus / pull back / quit |
+
+### Editing & Creation
+
+| Input | Action |
+| :--- | :--- |
+| `i` or click text (Locked mode) | Enter line-level Live-Preview edit mode at cursor |
+| `Arrows` / `Home` / `End` | Move cursor (`Shift` to extend selection) |
+| `Ctrl+S` | Save atomically, refresh title/wikilinks, and re-embed & glide in background |
+| `Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`) | Undo / redo |
+| `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Select all / copy / cut / paste |
+| `Ctrl+N` | Create new Markdown note (from template) in active folder and open in edit mode |
+| `Ctrl+Shift+N` | Create new folder in active sidebar directory |
+| `Esc` | Exit edit mode (keeping unsaved changes until `Ctrl+S` or doc switch) |
 
 ## License
 

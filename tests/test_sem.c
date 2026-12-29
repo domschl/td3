@@ -547,6 +547,15 @@ static void test_add_doc(void) {
     td3_file_tree *tree = td3_file_tree_build(c);
     TD3_ASSERT(tree != NULL && td3_file_tree_reveal_doc(tree, 1) >= 0);
     td3_file_tree_destroy(tree);
+
+    /* Refresh doc with a new heading/title updates wikilink lookup */
+    const char *upd =
+        "---\ncontext: sub\ncreation_date: '2026-01-01T00:00:00+00:00'\nuuid: 9999-aaaa\n---\n\n# Renamed Heading\n";
+    bool tchg = td3_corpus_refresh_doc(c, 1, upd, strlen(upd));
+    TD3_ASSERT(tchg);
+    TD3_ASSERT_EQ(td3_corpus_resolve_wikilink(c, "9999-aaaa"), 1);
+    TD3_ASSERT_EQ(td3_corpus_resolve_wikilink(c, "Renamed Heading"), 1);
+
     td3_corpus_destroy(c);
     remove(p1);
     rmdir(dir);
