@@ -477,11 +477,24 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
             case XKB_KEY_p: case XKB_KEY_P:
                 if (wl->input.key_shift) wl->input.key_ctrl_shift_p = true;
                 break;
+            case XKB_KEY_h: case XKB_KEY_H:
+                wl->input.key_ctrl_h = true;
+                break;
+            case XKB_KEY_o: case XKB_KEY_O:
+                wl->input.key_hist_back = true;
+                break;
+            case XKB_KEY_i: case XKB_KEY_I:
+                wl->input.key_hist_fwd = true;
+                break;
             case XKB_KEY_Return: case XKB_KEY_KP_Enter:
                 wl->input.key_ctrl_enter = true;
                 break;
             default: break;
         }
+    } else if (pressed && wl->input.key_alt && sym == XKB_KEY_bracketleft) {
+        wl->input.key_hist_back = true;
+    } else if (pressed && wl->input.key_alt && sym == XKB_KEY_bracketright) {
+        wl->input.key_hist_fwd = true;
     } else if (pressed && sym == XKB_KEY_F1) {
         wl->input.key_f1 = true;
     } else if (pressed && sym == XKB_KEY_F2) {
@@ -915,6 +928,7 @@ void td3_wl_consume_input(td3_wayland *wl, td3_wl_input *out_input) {
     wl->input.key_ctrl_plus = wl->input.key_ctrl_minus = wl->input.key_ctrl_zero = false;
     wl->input.key_ctrl_shift_p = wl->input.key_f1 = wl->input.key_f2 = false;
     wl->input.key_question = wl->input.key_ctrl_enter = false;
+    wl->input.key_ctrl_h = wl->input.key_hist_back = wl->input.key_hist_fwd = false;
     wl->input.key_escape = false;
     wl->input.key_space = false;
     wl->input.key_l = false;

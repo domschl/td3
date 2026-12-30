@@ -158,6 +158,10 @@ void td3_cmd_registry_register_builtins(td3_cmd_registry *reg) {
     add_builtin(reg, "view.font_inc", "View",   "Increase Font Size",      "Ctrl++",       TD3_WHEN_ALWAYS,                                  TD3_ACT_FONT_INC);
     add_builtin(reg, "view.font_dec", "View",   "Decrease Font Size",      "Ctrl+-",       TD3_WHEN_ALWAYS,                                  TD3_ACT_FONT_DEC);
     add_builtin(reg, "view.font_rst", "View",   "Reset Font Size",         "Ctrl+0",       TD3_WHEN_ALWAYS,                                  TD3_ACT_FONT_RESET);
+    add_builtin(reg, "nav.history",   "Nav",    "Show History",            "Ctrl+H",       TD3_WHEN_CLOUD_MODE,                              TD3_ACT_SHOW_HISTORY);
+    add_builtin(reg, "nav.back",      "Nav",    "Back in History",         "Alt+[",        TD3_WHEN_CLOUD_MODE,                              TD3_ACT_HIST_BACK);
+    add_builtin(reg, "nav.forward",   "Nav",    "Forward in History",      "Alt+]",        TD3_WHEN_CLOUD_MODE,                              TD3_ACT_HIST_FORWARD);
+    add_builtin(reg, "nav.hist_clr",  "Nav",    "Clear History",           "",             TD3_WHEN_CLOUD_MODE,                              TD3_ACT_HIST_CLEAR);
     add_builtin(reg, "view.sidebar",  "View",   "Toggle File Sidebar",     "Tab",          TD3_WHEN_CLOUD_MODE,                              TD3_ACT_TOGGLE_SIDEBAR);
     add_builtin(reg, "view.captions", "View",   "Toggle Region Captions",  "L",            TD3_WHEN_CLOUD_MODE,                              TD3_ACT_TOGGLE_CAPTIONS);
     add_builtin(reg, "cloud.relayout","Cloud",  "Global UMAP Re-layout",   "",             TD3_WHEN_CLOUD_MODE,                              TD3_ACT_GLOBAL_RELAYOUT);
@@ -311,6 +315,8 @@ char *td3_generate_help_markdown(
     sb_appendf(&sb, "| `L` | Toggle 3D region captions |\n");
     sb_appendf(&sb, "| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font size |\n");
     sb_appendf(&sb, "| `Ctrl+Shift+P` / `F1` | Open Command Palette |\n");
+    sb_appendf(&sb, "| `Ctrl+H` | Open visited document History Picker |\n");
+    sb_appendf(&sb, "| `Alt+[` / `Alt+]` (`Ctrl+O`/`Ctrl+I`) | Navigate Back / Forward in history |\n");
     sb_appendf(&sb, "| `?` | Open this Help overlay |\n");
     sb_appendf(&sb, "| `Esc` | Close overlay / exit edit / unlock / pull back / quit |\n\n");
 

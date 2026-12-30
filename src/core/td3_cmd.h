@@ -41,6 +41,10 @@ typedef enum td3_cmd_action {
     TD3_ACT_CORPUS_ADD,
     TD3_ACT_CORPUS_TOGGLE,
     TD3_ACT_CORPUS_REMOVE,
+    TD3_ACT_SHOW_HISTORY,
+    TD3_ACT_HIST_BACK,
+    TD3_ACT_HIST_FORWARD,
+    TD3_ACT_HIST_CLEAR,
     TD3_ACT_EXTERNAL
 } td3_cmd_action;
 

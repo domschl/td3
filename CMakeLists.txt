@@ -105,6 +105,7 @@ add_library(td3_core STATIC
     src/core/td3_math.c
     src/core/td3_config.c
     src/core/td3_cmd.c
+    src/core/td3_history.c
     src/core/td3_version.c
 )
 add_dependencies(td3_core td3_gen_version)
@@ -280,3 +281,9 @@ target_include_directories(test_fileops PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMA
 target_compile_options(test_fileops PRIVATE ${TD3_WARNINGS})
 target_link_libraries(test_fileops PRIVATE td3_sem)
 add_test(NAME test_fileops COMMAND test_fileops)
+
+add_executable(test_history tests/test_history.c)
+target_include_directories(test_history PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(test_history PRIVATE ${TD3_WARNINGS})
+target_link_libraries(test_history PRIVATE td3_core)
+add_test(NAME test_history COMMAND test_history)
