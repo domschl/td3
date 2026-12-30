@@ -394,6 +394,7 @@ td3_corpus *td3_corpus_scan(const char *root_dir, size_t max_docs, size_t max_ch
 
     for (size_t i = 0; i < corpus->doc_count; ++i) {
         const td3_doc_entry *e = &corpus->docs[i];
+        if (e->deleted) continue;
         if (e->uuid && e->uuid[0]) {
             idx_map_put(corpus->uuid_map, corpus->uuid_map_cap, e->uuid, (int64_t)i, false);
         }
@@ -406,12 +407,14 @@ td3_corpus *td3_corpus_scan(const char *root_dir, size_t max_docs, size_t max_ch
         }
     }
 
+    td3_corpus_build_backlinks(corpus);
     return corpus;
 }
 
 static char *arena_dup_slice(td3_arena *arena, const char *s, size_t len);
 
-static void corpus_rebuild_maps(td3_corpus *corpus) {
+void td3_corpus_rebuild_maps(td3_corpus *corpus) {
+    if (!corpus) return;
     td3_free(corpus->uuid_map);
     td3_free(corpus->title_map);
     corpus->uuid_map = NULL;
@@ -423,6 +426,7 @@ static void corpus_rebuild_maps(td3_corpus *corpus) {
     idx_map_init(&corpus->title_map, &corpus->title_map_cap, corpus->doc_count * 2u + 32u);
     for (size_t i = 0; i < corpus->doc_count; ++i) {
         const td3_doc_entry *e = &corpus->docs[i];
+        if (e->deleted) continue;
         if (e->uuid && e->uuid[0]) {
             idx_map_put(corpus->uuid_map, corpus->uuid_map_cap, e->uuid, (int64_t)i, false);
         }
@@ -434,6 +438,98 @@ static void corpus_rebuild_maps(td3_corpus *corpus) {
             idx_map_put(corpus->title_map, corpus->title_map_cap, stem, (int64_t)i, true);
         }
     }
+}
+
+static void doc_add_backlink(td3_doc_entry *dst, int64_t src_doc_idx) {
+    for (size_t i = 0; i < dst->backlink_count; ++i) {
+        if (dst->backlinks[i] == src_doc_idx) return;
+    }
+    if (dst->backlink_count == dst->backlink_cap) {
+        size_t ncap = dst->backlink_cap ? dst->backlink_cap * 2u : 8u;
+        dst->backlinks = (int64_t *)td3_realloc(dst->backlinks, ncap * sizeof(int64_t));
+        dst->backlink_cap = ncap;
+    }
+    dst->backlinks[dst->backlink_count++] = src_doc_idx;
+}
+
+static void collect_backlinks_inlines(td3_corpus *corpus, int64_t src_doc_idx, const td3_inline *inl) {
+    for (const td3_inline *it = inl; it; it = it->next) {
+        if (it->kind == TD3_INL_WIKILINK && it->target && it->target[0]) {
+            int64_t dst = td3_corpus_resolve_wikilink(corpus, it->target);
+            if (dst >= 0 && (size_t)dst < corpus->doc_count && dst != src_doc_idx &&
+                !corpus->docs[dst].deleted) {
+                doc_add_backlink(&corpus->docs[dst], src_doc_idx);
+            }
+        }
+        if (it->first_child) {
+            collect_backlinks_inlines(corpus, src_doc_idx, it->first_child);
+        }
+    }
+}
+
+static void collect_backlinks_blocks(td3_corpus *corpus, int64_t src_doc_idx, const td3_block *blk) {
+    for (const td3_block *b = blk; b; b = b->next) {
+        if (b->inlines) collect_backlinks_inlines(corpus, src_doc_idx, b->inlines);
+        if (b->first_child) collect_backlinks_blocks(corpus, src_doc_idx, b->first_child);
+        if (b->kind == TD3_BLK_TABLE && b->table_cells) {
+            size_t total = b->table_rows * b->table_cols;
+            for (size_t i = 0; i < total; ++i) {
+                if (b->table_cells[i].inlines) {
+                    collect_backlinks_inlines(corpus, src_doc_idx, b->table_cells[i].inlines);
+                }
+            }
+        }
+    }
+}
+
+void td3_corpus_build_backlinks(td3_corpus *corpus) {
+    if (!corpus) return;
+    for (size_t i = 0; i < corpus->doc_count; ++i) {
+        corpus->docs[i].backlink_count = 0;
+    }
+    td3_arena scratch;
+    td3_arena_init(&scratch, 64u * 1024u);
+    for (size_t i = 0; i < corpus->doc_count; ++i) {
+        if (corpus->docs[i].deleted || !corpus->docs[i].path) continue;
+        size_t len = 0;
+        char *src = read_file_ro(corpus->docs[i].path, &len);
+        if (!src) continue;
+        td3_arena_reset(&scratch);
+        td3_doc *doc = td3_parse_document(src, len, &scratch);
+        if (doc) collect_backlinks_blocks(corpus, (int64_t)i, doc->first_block);
+        td3_free(src);
+    }
+    td3_arena_destroy(&scratch);
+}
+
+void td3_corpus_update_doc_backlinks(
+    td3_corpus *corpus,
+    int64_t src_doc_idx,
+    const char *content,
+    size_t content_len
+) {
+    if (!corpus || src_doc_idx < 0 || (size_t)src_doc_idx >= corpus->doc_count) return;
+    for (size_t i = 0; i < corpus->doc_count; ++i) {
+        td3_doc_entry *d = &corpus->docs[i];
+        for (size_t j = 0; j < d->backlink_count; ) {
+            if (d->backlinks[j] == src_doc_idx) {
+                d->backlinks[j] = d->backlinks[--d->backlink_count];
+            } else {
+                j++;
+            }
+        }
+    }
+    if (!content || content_len == 0 || corpus->docs[src_doc_idx].deleted) return;
+    td3_arena scratch;
+    td3_arena_init(&scratch, 32u * 1024u);
+    td3_doc *doc = td3_parse_document(content, content_len, &scratch);
+    if (doc) collect_backlinks_blocks(corpus, src_doc_idx, doc->first_block);
+    td3_arena_destroy(&scratch);
+}
+
+size_t td3_corpus_backlink_count(const td3_corpus *corpus, int64_t doc_idx) {
+    if (!corpus || doc_idx < 0 || (size_t)doc_idx >= corpus->doc_count) return 0;
+    return corpus->docs[doc_idx].backlink_count;
 }
 
 int64_t td3_corpus_add_doc(
@@ -514,7 +610,10 @@ int64_t td3_corpus_add_doc(
         memset(corpus->embeddings + old_floats, 0, (size_t)corpus->embed_dim * sizeof(float));
     }
 
-    corpus_rebuild_maps(corpus);
+    td3_corpus_rebuild_maps(corpus);
+    if (content && content_len > 0) {
+        td3_corpus_update_doc_backlinks(corpus, (int64_t)doc_idx, content, content_len);
+    }
     td3_arena_destroy(&scratch);
     return (int64_t)doc_idx;
 }
@@ -584,14 +683,18 @@ bool td3_corpus_refresh_doc(
         }
     }
     if (map_dirty) {
-        corpus_rebuild_maps(corpus);
+        td3_corpus_rebuild_maps(corpus);
     }
+    td3_corpus_update_doc_backlinks(corpus, doc_idx, content, content_len);
     td3_arena_destroy(&scratch);
     return title_changed;
 }
 
 void td3_corpus_destroy(td3_corpus *corpus) {
     if (!corpus) return;
+    for (size_t i = 0; i < corpus->doc_count; ++i) {
+        td3_free(corpus->docs[i].backlinks);
+    }
     td3_free(corpus->uuid_map);
     td3_free(corpus->title_map);
     td3_free(corpus->embeddings);
@@ -1335,7 +1438,7 @@ size_t td3_corpus_hybrid_search(
 
     for (size_t d = 0; d < corpus->doc_count; ++d) {
         const td3_doc_entry *de = &corpus->docs[d];
-        if (de->chunk_count == 0 || de->first_chunk >= corpus->node_count) continue;
+        if (de->deleted || de->chunk_count == 0 || de->first_chunk >= corpus->node_count) continue;
 
         float title_boost = 0.0f;
         bool is_exact = ((int64_t)d == exact_doc) || (de->title && str_eq_ci(de->title, qbuf));
@@ -1480,6 +1583,7 @@ td3_file_tree *td3_file_tree_build(const td3_corpus *corpus) {
     }
 
     for (size_t d = 0; d < corpus->doc_count; ++d) {
+        if (corpus->docs[d].deleted) continue;
         const char *rp = corpus->docs[d].rel_path;
         if (!rp || !rp[0]) continue;
         size_t rlen = strlen(rp);

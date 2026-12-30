@@ -69,6 +69,8 @@ set(TD3_WARNINGS
 add_library(td3_core STATIC
     src/core/td3_mem.c
     src/core/td3_math.c
+    src/core/td3_config.c
+    src/core/td3_cmd.c
 )
 target_include_directories(td3_core PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_compile_definitions(td3_core PUBLIC _POSIX_C_SOURCE=200809L)
@@ -107,6 +109,7 @@ add_library(td3_sem STATIC
     src/sem/td3_embed.c
     src/sem/td3_cache.c
     src/sem/td3_umap.c
+    src/sem/td3_fileops.c
 )
 target_include_directories(td3_sem PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_compile_options(td3_sem PRIVATE ${TD3_WARNINGS})
@@ -177,6 +180,18 @@ target_compile_options(test_math PRIVATE ${TD3_WARNINGS})
 target_link_libraries(test_math PRIVATE td3_core)
 add_test(NAME test_math COMMAND test_math)
 
+add_executable(test_config tests/test_config.c)
+target_include_directories(test_config PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(test_config PRIVATE ${TD3_WARNINGS})
+target_link_libraries(test_config PRIVATE td3_core)
+add_test(NAME test_config COMMAND test_config)
+
+add_executable(test_cmd tests/test_cmd.c)
+target_include_directories(test_cmd PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(test_cmd PRIVATE ${TD3_WARNINGS})
+target_link_libraries(test_cmd PRIVATE td3_core)
+add_test(NAME test_cmd COMMAND test_cmd)
+
 add_executable(test_text tests/test_text.c)
 target_include_directories(test_text PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
 target_compile_options(test_text PRIVATE ${TD3_WARNINGS})
@@ -206,3 +221,9 @@ target_include_directories(test_sem PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_S
 target_compile_options(test_sem PRIVATE ${TD3_WARNINGS})
 target_link_libraries(test_sem PRIVATE td3_sem)
 add_test(NAME test_sem COMMAND test_sem)
+
+add_executable(test_fileops tests/test_fileops.c)
+target_include_directories(test_fileops PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(test_fileops PRIVATE ${TD3_WARNINGS})
+target_link_libraries(test_fileops PRIVATE td3_sem)
+add_test(NAME test_fileops COMMAND test_fileops)

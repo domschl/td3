@@ -108,10 +108,40 @@ static void test_template_rendering(void) {
     td3_free(fb);
 }
 
+static void test_wikilink_ac_apply(void) {
+    td3_editor ed;
+    td3_editor_init(&ed);
+
+    /* Without existing closing ]] */
+    const char *s1 = "See [[Qu";
+    td3_editor_load(&ed, "t.md", 0, s1, strlen(s1));
+    td3_editor_set_cursor(&ed, strlen(s1), false);
+    size_t c1 = td3_wikilink_ac_apply(&ed, 4u, false, "Quantum Mechanics");
+    TD3_ASSERT(strcmp(ed.text, "See [[Quantum Mechanics]]") == 0);
+    TD3_ASSERT_EQ(c1, strlen("See [[Quantum Mechanics]]"));
+    TD3_ASSERT_EQ(ed.cursor, c1);
+    TD3_ASSERT(td3_editor_undo(&ed));
+    TD3_ASSERT(strcmp(ed.text, "See [[Qu") == 0);
+
+    /* With existing closing ]] */
+    const char *s2 = "See [[Qu]] end";
+    td3_editor_load(&ed, "t.md", 0, s2, strlen(s2));
+    td3_editor_set_cursor(&ed, 8u, false);
+    size_t c2 = td3_wikilink_ac_apply(&ed, 4u, true, "Quantum");
+    TD3_ASSERT(strcmp(ed.text, "See [[Quantum]] end") == 0);
+    TD3_ASSERT_EQ(c2, 15u);
+    TD3_ASSERT_EQ(ed.cursor, 15u);
+    TD3_ASSERT(td3_editor_undo(&ed));
+    TD3_ASSERT(strcmp(ed.text, "See [[Qu]] end") == 0);
+
+    td3_editor_destroy(&ed);
+}
+
 int main(void) {
     test_utf8_edit_and_nav();
     test_atomic_save();
     test_template_rendering();
+    test_wikilink_ac_apply();
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);
     if (g_td3_test_failures != 0) return 1;

@@ -197,7 +197,9 @@ bool td3_cache_save_masked(const char *cache_path, const td3_corpus *corpus, con
 
     size_t out_count = 0;
     for (size_t i = 0; i < corpus->node_count; ++i) {
-        if (!valid_mask || valid_mask[i]) out_count++;
+        if (valid_mask && !valid_mask[i]) continue;
+        if (corpus->docs[corpus->nodes[i].doc_idx].deleted) continue;
+        out_count++;
     }
 
     size_t tmp_len = strlen(cache_path) + 5u;
@@ -226,6 +228,7 @@ bool td3_cache_save_masked(const char *cache_path, const td3_corpus *corpus, con
             if (valid_mask && !valid_mask[i]) continue;
             const td3_chunk_node *cn = &corpus->nodes[i];
             const td3_doc_entry *doc = &corpus->docs[cn->doc_idx];
+            if (doc->deleted) continue;
             recs[w].rel_path_hash = doc->rel_path_hash;
             recs[w].chunk_hash = cn->chunk_hash;
             recs[w].pos3d[0] = cn->pos3d.x;
@@ -239,12 +242,13 @@ bool td3_cache_save_masked(const char *cache_path, const td3_corpus *corpus, con
     }
 
     if (ok && out_count > 0) {
-        if (!valid_mask) {
+        if (!valid_mask && out_count == corpus->node_count) {
             size_t emb_floats = out_count * (size_t)corpus->embed_dim;
             ok = fwrite(corpus->embeddings, sizeof(float), emb_floats, f) == emb_floats;
         } else {
             for (size_t i = 0; i < corpus->node_count && ok; ++i) {
-                if (!valid_mask[i]) continue;
+                if (valid_mask && !valid_mask[i]) continue;
+                if (corpus->docs[corpus->nodes[i].doc_idx].deleted) continue;
                 ok = fwrite(corpus->embeddings + i * (size_t)corpus->embed_dim,
                             sizeof(float), corpus->embed_dim, f) == corpus->embed_dim;
             }

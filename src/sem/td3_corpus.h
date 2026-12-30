@@ -21,6 +21,10 @@ typedef struct td3_doc_entry {
     int64_t mtime;
     size_t first_chunk;
     size_t chunk_count;
+    bool deleted;
+    int64_t *backlinks;
+    size_t backlink_count;
+    size_t backlink_cap;
 } td3_doc_entry;
 
 typedef struct td3_chunk_node {
@@ -86,6 +90,15 @@ bool td3_corpus_refresh_doc(
     size_t content_len
 );
 int64_t td3_corpus_resolve_wikilink(const td3_corpus *corpus, const char *target);
+void td3_corpus_rebuild_maps(td3_corpus *corpus);
+void td3_corpus_build_backlinks(td3_corpus *corpus);
+void td3_corpus_update_doc_backlinks(
+    td3_corpus *corpus,
+    int64_t src_doc_idx,
+    const char *content,
+    size_t content_len
+);
+size_t td3_corpus_backlink_count(const td3_corpus *corpus, int64_t doc_idx);
 
 /* Rewrite plain-text spans matching corpus document titles (longest-to-shortest) into TD3_INL_WIKILINK */
 void td3_corpus_apply_autolinks(

@@ -338,6 +338,37 @@ int main(void) {
     size_t end_b = td3_layout_hit_test_byte(raw_root, raw_md, strlen(raw_md), 400.0f, 10.0f);
     TD3_ASSERT_EQ(end_b, strlen("Hello world"));
 
+    /* M2: Implicit filename-as-H1 synthesis & duplicate-H1 suppression */
+    const char *no_h1_md = "Body paragraph without title.\n";
+    td3_doc *no_h1_doc = td3_parse_document(no_h1_md, strlen(no_h1_md), &arena);
+    td3_layout_opts h1_off = { .doc_title = "My Note", .filename_is_h1 = false };
+    td3_layout_opts h1_on  = { .doc_title = "My Note", .filename_is_h1 = true };
+    td3_box *box_off = td3_layout_document_with_opts(no_h1_doc, &fonts, 500.0f, &h1_off, NULL, &arena);
+    td3_box *box_on  = td3_layout_document_with_opts(no_h1_doc, &fonts, 500.0f, &h1_on, NULL, &arena);
+    TD3_ASSERT(box_off != NULL && box_on != NULL);
+    TD3_ASSERT(box_on->height > box_off->height + 10.0f);
+    TD3_ASSERT(box_on->first_child != NULL && !box_on->first_child->has_source);
+
+    const char *dup_h1_md = "# my note\n\nBody text.\n";
+    td3_doc *dup_h1_doc = td3_parse_document(dup_h1_md, strlen(dup_h1_md), &arena);
+    td3_box *dup_off = td3_layout_document_with_opts(dup_h1_doc, &fonts, 500.0f, &h1_off, NULL, &arena);
+    td3_box *dup_on  = td3_layout_document_with_opts(dup_h1_doc, &fonts, 500.0f, &h1_on, NULL, &arena);
+    TD3_ASSERT(fabsf(dup_on->height - dup_off->height) < 0.01f);
+
+    /* M3: External link vs wikilink hit testing */
+    const char *lk_md = "Visit [Example](https://example.com) or [[Target Note]] now.\n";
+    td3_doc *lk_doc = td3_parse_document(lk_md, strlen(lk_md), &arena);
+    td3_box *lk_root = td3_layout_document(lk_doc, &fonts, 700.0f, &arena);
+    bool saw_ext = false, saw_wiki = false;
+    for (float sx = 4.0f; sx < 680.0f; sx += 8.0f) {
+        td3_link_kind lk = TD3_LINK_NONE;
+        const char *tgt = td3_layout_hit_test_link_ex(lk_root, sx, 10.0f, &lk);
+        if (tgt && lk == TD3_LINK_EXTERNAL && strcmp(tgt, "https://example.com") == 0) saw_ext = true;
+        if (tgt && lk == TD3_LINK_WIKILINK && strcmp(tgt, "Target Note") == 0) saw_wiki = true;
+    }
+    TD3_ASSERT(saw_ext);
+    TD3_ASSERT(saw_wiki);
+
     float root_h = root->height;
 
     td3_free(text);

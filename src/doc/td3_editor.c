@@ -233,6 +233,33 @@ bool td3_editor_insert(td3_editor *ed, const char *utf8, size_t len) {
     return true;
 }
 
+size_t td3_wikilink_ac_apply(
+    td3_editor *ed,
+    size_t open_pos,
+    bool has_closing,
+    const char *target_title
+) {
+    if (!ed || !ed->loaded || !target_title || !target_title[0]) return 0;
+    size_t start = open_pos + 2u;
+    if (start > ed->cursor || ed->cursor > ed->len) return 0;
+    size_t tlen = strlen(target_title);
+    size_t ins_len = tlen + (has_closing ? 0u : 2u);
+    char *buf = (char *)td3_alloc(ins_len + 1u);
+    memcpy(buf, target_title, tlen);
+    if (!has_closing) {
+        buf[tlen] = ']';
+        buf[tlen + 1u] = ']';
+    }
+    buf[ins_len] = '\0';
+    size_t nc = start + tlen + 2u;
+    if (nc > ed->len - (ed->cursor - start) + ins_len) {
+        nc = start + ins_len;
+    }
+    apply_edit(ed, start, ed->cursor - start, buf, ins_len, nc, nc);
+    td3_free(buf);
+    return nc;
+}
+
 bool td3_editor_backspace(td3_editor *ed) {
     if (!ed || !ed->loaded) return false;
     if (td3_editor_has_selection(ed)) {
@@ -584,10 +611,11 @@ static char *replace_all_tokens(
     return buf;
 }
 
-char *td3_render_doc_template(
+char *td3_render_doc_template_ex(
     const char *template_path,
     const char *rel_dir,
     const char *title,
+    bool filename_is_h1,
     size_t *out_len
 ) {
     char *tmpl = NULL;
@@ -609,9 +637,17 @@ char *td3_render_doc_template(
     }
 
     if (!tmpl) {
+        char *fb = NULL;
+        if (filename_is_h1) {
+            fb = (char *)td3_alloc(2u);
+            fb[0] = '\n';
+            fb[1] = '\0';
+            if (out_len) *out_len = 1u;
+            return fb;
+        }
         const char *t = (title && title[0]) ? title : "Untitled";
         size_t need = strlen(t) + 8u;
-        char *fb = (char *)td3_alloc(need);
+        fb = (char *)td3_alloc(need);
         int wn = snprintf(fb, need, "# %s\n\n", t);
         if (out_len) *out_len = wn > 0 ? (size_t)wn : 0u;
         return fb;
@@ -631,4 +667,13 @@ char *td3_render_doc_template(
     char *res = replace_all_tokens(tmpl, tlen, keys, vals, 4u, out_len);
     td3_free(tmpl);
     return res;
+}
+
+char *td3_render_doc_template(
+    const char *template_path,
+    const char *rel_dir,
+    const char *title,
+    size_t *out_len
+) {
+    return td3_render_doc_template_ex(template_path, rel_dir, title, false, out_len);
 }

@@ -82,9 +82,24 @@ bool td3_editor_paste(td3_editor *ed);
 
 bool td3_editor_save_atomic(td3_editor *ed);
 
+/* Apply wikilink autocomplete replacement as a single undoable edit */
+size_t td3_wikilink_ac_apply(
+    td3_editor *ed,
+    size_t open_pos,
+    bool has_closing,
+    const char *target_title
+);
+
 /* New-document template helpers */
 void td3_generate_uuid_v4(char out[37]);
 void td3_format_timestamp_iso8601(char out[40]);
+char *td3_render_doc_template_ex(
+    const char *template_path,
+    const char *rel_dir,
+    const char *title,
+    bool filename_is_h1,
+    size_t *out_len
+);
 char *td3_render_doc_template(
     const char *template_path,
     const char *rel_dir,

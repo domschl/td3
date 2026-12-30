@@ -465,8 +465,24 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
                 if (wl->input.key_shift) wl->input.key_ctrl_shift_n = true;
                 else wl->input.key_ctrl_n = true;
                 break;
+            case XKB_KEY_plus: case XKB_KEY_equal: case XKB_KEY_KP_Add:
+                wl->input.key_ctrl_plus = true;
+                break;
+            case XKB_KEY_minus: case XKB_KEY_KP_Subtract:
+                wl->input.key_ctrl_minus = true;
+                break;
+            case XKB_KEY_0: case XKB_KEY_KP_0:
+                wl->input.key_ctrl_zero = true;
+                break;
+            case XKB_KEY_p: case XKB_KEY_P:
+                if (wl->input.key_shift) wl->input.key_ctrl_shift_p = true;
+                break;
             default: break;
         }
+    } else if (pressed && sym == XKB_KEY_F1) {
+        wl->input.key_f1 = true;
+    } else if (pressed && sym == XKB_KEY_F2) {
+        wl->input.key_f2 = true;
     } else if (pressed && !wl->input.key_alt && sym == XKB_KEY_i) {
         wl->input.key_i = true;
     }
@@ -891,6 +907,8 @@ void td3_wl_consume_input(td3_wayland *wl, td3_wl_input *out_input) {
     wl->input.key_ctrl_s = wl->input.key_ctrl_z = wl->input.key_ctrl_y = false;
     wl->input.key_ctrl_a = wl->input.key_ctrl_c = wl->input.key_ctrl_x = wl->input.key_ctrl_v = false;
     wl->input.key_ctrl_n = wl->input.key_ctrl_shift_n = false;
+    wl->input.key_ctrl_plus = wl->input.key_ctrl_minus = wl->input.key_ctrl_zero = false;
+    wl->input.key_ctrl_shift_p = wl->input.key_f1 = wl->input.key_f2 = false;
     wl->input.key_escape = false;
     wl->input.key_space = false;
     wl->input.key_l = false;

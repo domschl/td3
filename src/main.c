@@ -1,3 +1,5 @@
+#include "core/td3_cmd.h"
+#include "core/td3_config.h"
 #include "core/td3_math.h"
 #include "core/td3_mem.h"
 #include "doc/td3_editor.h"
@@ -8,16 +10,19 @@
 #include "sem/td3_cache.h"
 #include "sem/td3_corpus.h"
 #include "sem/td3_embed.h"
+#include "sem/td3_fileops.h"
 #include "sem/td3_umap.h"
 #include "text/td3_font.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -450,6 +455,192 @@ typedef struct reembed_job {
     uint32_t dim;
 } reembed_job;
 
+/* M7: Asynchronous external command runner */
+#define TD3_EXT_OUT_CAP (256u * 1024u)
+
+typedef struct ext_cmd_job {
+    pthread_t th;
+    pthread_mutex_t mu;
+    bool active;
+    bool done;
+    int exit_code;
+    char output_mode[24];
+    int64_t target_doc_idx;
+    char title[128];
+    char argv[TD3_CONFIG_MAX_CMD_ARGS][512];
+    size_t argc;
+    char *stdout_buf;
+    size_t stdout_len;
+} ext_cmd_job;
+
+static void ext_cmd_job_init(ext_cmd_job *j) {
+    memset(j, 0, sizeof(*j));
+    pthread_mutex_init(&j->mu, NULL);
+}
+
+static void ext_cmd_job_finish(ext_cmd_job *j) {
+    if (j->active) {
+        pthread_join(j->th, NULL);
+        j->active = false;
+    }
+    td3_free(j->stdout_buf);
+    j->stdout_buf = NULL;
+    j->stdout_len = 0;
+    j->done = false;
+}
+
+static void ext_cmd_job_destroy(ext_cmd_job *j) {
+    ext_cmd_job_finish(j);
+    pthread_mutex_destroy(&j->mu);
+}
+
+static void *ext_cmd_worker_fn(void *arg) {
+    ext_cmd_job *j = (ext_cmd_job *)arg;
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        pthread_mutex_lock(&j->mu);
+        j->exit_code = -1;
+        j->done = true;
+        pthread_mutex_unlock(&j->mu);
+        return NULL;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        pthread_mutex_lock(&j->mu);
+        j->exit_code = -1;
+        j->done = true;
+        pthread_mutex_unlock(&j->mu);
+        return NULL;
+    }
+    if (pid == 0) {
+        close(pipefd[0]);
+        (void)dup2(pipefd[1], STDOUT_FILENO);
+        (void)dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) {
+            (void)dup2(dn, STDIN_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        char *args[TD3_CONFIG_MAX_CMD_ARGS + 1u];
+        for (size_t i = 0; i < j->argc; ++i) args[i] = j->argv[i];
+        args[j->argc] = NULL;
+        execvp(args[0], args);
+        const char *msg = "td3: failed to exec external command\n";
+        (void)write(STDERR_FILENO, msg, strlen(msg));
+        _exit(127);
+    }
+    close(pipefd[1]);
+    char *buf = (char *)td3_alloc(TD3_EXT_OUT_CAP + 1u);
+    size_t got = 0;
+    while (got < TD3_EXT_OUT_CAP) {
+        ssize_t n = read(pipefd[0], buf + got, TD3_EXT_OUT_CAP - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    buf[got] = '\0';
+    close(pipefd[0]);
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+
+    pthread_mutex_lock(&j->mu);
+    j->stdout_buf = buf;
+    j->stdout_len = got;
+    j->exit_code = code;
+    j->done = true;
+    pthread_mutex_unlock(&j->mu);
+    return NULL;
+}
+
+static void expand_cmd_arg(
+    const char *src,
+    const td3_corpus *corpus,
+    int64_t doc_idx,
+    char *out,
+    size_t out_cap
+) {
+    char tmp[512];
+    const char *d_path = (corpus && doc_idx >= 0 && (size_t)doc_idx < corpus->doc_count && corpus->docs[doc_idx].path) ? corpus->docs[doc_idx].path : "";
+    const char *d_rel = (corpus && doc_idx >= 0 && (size_t)doc_idx < corpus->doc_count && corpus->docs[doc_idx].rel_path) ? corpus->docs[doc_idx].rel_path : "";
+    const char *d_title = (corpus && doc_idx >= 0 && (size_t)doc_idx < corpus->doc_count && corpus->docs[doc_idx].title) ? corpus->docs[doc_idx].title : "";
+    const char *d_uuid = (corpus && doc_idx >= 0 && (size_t)doc_idx < corpus->doc_count && corpus->docs[doc_idx].uuid) ? corpus->docs[doc_idx].uuid : "";
+    const char *c_root = (corpus && corpus->root_dir) ? corpus->root_dir : "";
+
+    size_t w = 0;
+    const char *p = src;
+    while (*p && w + 1u < sizeof(tmp)) {
+        const char *rep = NULL;
+        size_t plen = 0;
+        if (strncmp(p, "{{doc.path}}", 12u) == 0) { rep = d_path; plen = 12u; }
+        else if (strncmp(p, "{{doc.rel_path}}", 16u) == 0) { rep = d_rel; plen = 16u; }
+        else if (strncmp(p, "{{doc.title}}", 13u) == 0) { rep = d_title; plen = 13u; }
+        else if (strncmp(p, "{{doc.uuid}}", 12u) == 0) { rep = d_uuid; plen = 12u; }
+        else if (strncmp(p, "{{corpus.root}}", 15u) == 0) { rep = c_root; plen = 15u; }
+        if (rep) {
+            size_t rl = strlen(rep);
+            size_t avail = sizeof(tmp) - 1u - w;
+            if (rl > avail) rl = avail;
+            memcpy(tmp + w, rep, rl);
+            w += rl;
+            p += plen;
+        } else {
+            tmp[w++] = *p++;
+        }
+    }
+    tmp[w] = '\0';
+    td3_config_expand_tilde(tmp, out, out_cap);
+}
+
+static bool ext_cmd_job_start(
+    ext_cmd_job *j,
+    const td3_ext_command *ec,
+    const td3_corpus *corpus,
+    int64_t doc_idx
+) {
+    if (!ec || ec->argc == 0 || j->active) return false;
+    ext_cmd_job_finish(j);
+    j->argc = ec->argc;
+    j->target_doc_idx = doc_idx;
+    snprintf(j->output_mode, sizeof(j->output_mode), "%s", ec->output[0] ? ec->output : "none");
+    snprintf(j->title, sizeof(j->title), "%s", ec->title[0] ? ec->title : ec->id);
+    for (size_t i = 0; i < ec->argc; ++i) {
+        expand_cmd_arg(ec->argv[i], corpus, doc_idx, j->argv[i], sizeof(j->argv[i]));
+    }
+    j->done = false;
+    j->exit_code = 0;
+    if (pthread_create(&j->th, NULL, ext_cmd_worker_fn, j) != 0) {
+        return false;
+    }
+    j->active = true;
+    return true;
+}
+
+static void rebuild_cmd_registry(td3_cmd_registry *reg, td3_config *cfg, const td3_corpus *corpus) {
+    td3_cmd_registry_init(reg);
+    td3_cmd_registry_register_builtins(reg);
+    if (corpus && corpus->root_dir && corpus->root_dir[0]) {
+        char local_cmd[1200];
+        snprintf(local_cmd, sizeof(local_cmd), "%s/.td3/commands.toml", corpus->root_dir);
+        (void)td3_config_load_file(cfg, local_cmd);
+    }
+    for (size_t i = 0; i < cfg->ext_command_count; ++i) {
+        const td3_ext_command *ec = &cfg->ext_commands[i];
+        if (!ec->title[0] || ec->argc == 0) continue;
+        td3_cmd_entry e;
+        memset(&e, 0, sizeof(e));
+        snprintf(e.id, sizeof(e.id), "%s", ec->id[0] ? ec->id : "ext.cmd");
+        snprintf(e.category, sizeof(e.category), "Ext");
+        snprintf(e.title, sizeof(e.title), "%s", ec->title);
+        e.when_mask = TD3_WHEN_ALWAYS;
+        e.action = TD3_ACT_EXTERNAL;
+        e.ext_index = (int)i;
+        (void)td3_cmd_registry_add(reg, &e);
+    }
+}
+
 static void reembed_job_init(reembed_job *j) {
     memset(j, 0, sizeof(*j));
     pthread_mutex_init(&j->mu, NULL);
@@ -608,6 +799,105 @@ static void editor_ensure_doc_loaded(
     }
 }
 
+static void path_stem(const char *path, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return;
+    out[0] = '\0';
+    if (!path || !path[0]) return;
+    const char *base = strrchr(path, '/');
+    base = base ? (base + 1) : path;
+    size_t len = strlen(base);
+    if (len >= 3u && strcmp(base + len - 3u, ".md") == 0) {
+        len -= 3u;
+    }
+    if (len >= out_cap) len = out_cap - 1u;
+    memcpy(out, base, len);
+    out[len] = '\0';
+}
+
+static bool extract_uri_scheme(const char *url, char *out_scheme, size_t out_cap) {
+    if (!url || !out_scheme || out_cap < 2u) return false;
+    const char *colon = strchr(url, ':');
+    if (!colon || colon == url) return false;
+    size_t len = (size_t)(colon - url);
+    if (len >= out_cap) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)url[i];
+        bool ok = isalnum(c) || c == '+' || c == '-' || c == '.';
+        if (!ok) return false;
+        out_scheme[i] = (char)tolower(c);
+    }
+    out_scheme[len] = '\0';
+    return true;
+}
+
+static bool open_external_url(const td3_config *cfg, const char *url) {
+    if (!cfg || !cfg->open_external_links || !url || !url[0]) return false;
+    for (const unsigned char *p = (const unsigned char *)url; *p; ++p) {
+        if (*p < 0x20u || *p == 0x7fu) return false;
+    }
+    char scheme[32];
+    if (!extract_uri_scheme(url, scheme, sizeof(scheme))) return false;
+    const char *cmd = td3_config_find_link_handler(cfg, scheme);
+    if (!cmd || !cmd[0]) cmd = "xdg-open";
+
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        (void)setsid();
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            (void)dup2(dn, STDIN_FILENO);
+            (void)dup2(dn, STDOUT_FILENO);
+            (void)dup2(dn, STDERR_FILENO);
+            if (dn > STDERR_FILENO) close(dn);
+        }
+        char *argv_exec[3] = {(char *)cmd, (char *)url, NULL};
+        execvp(cmd, argv_exec);
+        _exit(127);
+    }
+    return true;
+}
+
+static bool reload_font_set(
+    td3_font_set *fonts,
+    td3_font_system *font_sys,
+    td3_font_face **io_ui_sans,
+    td3_font_face **io_ui_mono,
+    float *io_ui_scale,
+    uint32_t font_px,
+    const td3_config *cfg,
+    cloud_doc_slot *doc_cache,
+    size_t cache_slots,
+    uint64_t *io_edit_rev
+) {
+    /* Destroy UI faces BEFORE destroying the shared atlas they reference */
+    if (*io_ui_sans) {
+        td3_font_face_destroy(*io_ui_sans);
+        *io_ui_sans = NULL;
+    }
+    if (*io_ui_mono) {
+        td3_font_face_destroy(*io_ui_mono);
+        *io_ui_mono = NULL;
+    }
+    *io_ui_scale = 0.0f;
+
+    td3_font_set next_fonts;
+    if (!td3_font_set_init_ex(&next_fonts, font_sys, 4096u, font_px, cfg->font_serif, cfg->font_mono)) {
+        return false;
+    }
+    td3_font_set_destroy(fonts);
+    *fonts = next_fonts;
+
+    for (size_t i = 0; i < cache_slots; ++i) {
+        doc_cache[i].doc_idx = -1;
+        doc_cache[i].layout = NULL;
+    }
+    if (io_edit_rev) *io_edit_rev = UINT64_MAX;
+    return true;
+}
+
 static td3_box *cloud_doc_cache_get(
     cloud_doc_slot *slots,
     size_t count,
@@ -615,6 +905,7 @@ static td3_box *cloud_doc_cache_get(
     uint64_t frame_num,
     const td3_font_set *fonts,
     const td3_corpus *corpus,
+    bool filename_is_h1,
     bool allow_load,
     bool *out_did_load
 ) {
@@ -655,7 +946,16 @@ static td3_box *cloud_doc_cache_get(
     td3_corpus_apply_autolinks(corpus, doc_idx, s->doc, &s->arena);
     char doc_dir[1024];
     path_dirname(corpus->docs[doc_idx].path, doc_dir, sizeof(doc_dir));
-    s->layout = td3_layout_document_ex(s->doc, fonts, 660.0f, doc_dir, corpus->root_dir, &s->arena);
+    char stem[256];
+    path_stem(corpus->docs[doc_idx].rel_path, stem, sizeof(stem));
+    const char *h1_title = stem[0] ? stem : corpus->docs[doc_idx].title;
+    td3_layout_opts lopts = {
+        .base_dir = doc_dir,
+        .root_dir = corpus->root_dir,
+        .doc_title = h1_title,
+        .filename_is_h1 = filename_is_h1,
+    };
+    s->layout = td3_layout_document_with_opts(s->doc, fonts, 660.0f, &lopts, NULL, &s->arena);
     s->doc_idx = doc_idx;
     s->last_frame = frame_num;
     if (out_did_load) *out_did_load = true;
@@ -866,15 +1166,20 @@ typedef struct card_candidate {
 } card_candidate;
 
 typedef struct app_opts {
+    const char *config_path;
     const char *dir_path;
     const char *file_path;
     const char *template_path;
     size_t max_docs;
     bool mock_embed;
+    bool has_mock;
     bool relayout;
     const char *host;
+    bool has_host;
     uint16_t port;
+    bool has_port;
     const char *model;
+    bool has_model;
 } app_opts;
 
 static bool parse_args(int argc, char **argv, app_opts *opts) {
@@ -884,7 +1189,9 @@ static bool parse_args(int argc, char **argv, app_opts *opts) {
     opts->model = "EmbeddingGemma-2_Q8";
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
+            opts->config_path = argv[++i];
+        } else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) {
             opts->dir_path = argv[++i];
         } else if (strcmp(argv[i], "--template") == 0 && i + 1 < argc) {
             opts->template_path = argv[++i];
@@ -892,16 +1199,20 @@ static bool parse_args(int argc, char **argv, app_opts *opts) {
             opts->max_docs = (size_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--mock-embed") == 0) {
             opts->mock_embed = true;
+            opts->has_mock = true;
         } else if (strcmp(argv[i], "--relayout") == 0) {
             opts->relayout = true;
         } else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
             opts->host = argv[++i];
+            opts->has_host = true;
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             opts->port = (uint16_t)strtoul(argv[++i], NULL, 10);
+            opts->has_port = true;
         } else if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             opts->model = argv[++i];
+            opts->has_model = true;
         } else if (argv[i][0] == '-') {
-            fprintf(stderr, "Usage: %s [--dir <path>] [--template <path>] [--max-docs N] [--mock-embed] [--relayout] [--host H] [--port P] [--model M] [file.md]\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--config <path>] [--dir <path>] [--template <path>] [--max-docs N] [--mock-embed] [--relayout] [--host H] [--port P] [--model M] [file.md]\n", argv[0]);
             return false;
         } else {
             opts->file_path = argv[i];
@@ -993,13 +1304,52 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    td3_config cfg;
+    td3_config_init_defaults(&cfg);
+    bool loaded_cfg = false;
+    bool created_default_cfg = false;
+    const char *cfg_to_load = (opts.config_path && opts.config_path[0]) ? opts.config_path : cfg.config_path;
+    if (cfg_to_load && cfg_to_load[0]) {
+        if (td3_config_load_file(&cfg, cfg_to_load)) {
+            loaded_cfg = true;
+            fprintf(stderr, "td3: loaded config from %s\n", cfg.config_path);
+        } else if (opts.config_path && opts.config_path[0]) {
+            fprintf(stderr, "td3: warning: could not read config '%s'\n", opts.config_path);
+        }
+    }
+    /* Apply CLI overrides on top of config */
+    if (opts.dir_path && opts.dir_path[0]) {
+        td3_config_expand_tilde(opts.dir_path, cfg.corpus_dir, sizeof(cfg.corpus_dir));
+    } else if (!opts.file_path && cfg.corpus_dir[0]) {
+        opts.dir_path = cfg.corpus_dir;
+    }
+    if (opts.template_path && opts.template_path[0]) {
+        td3_config_expand_tilde(opts.template_path, cfg.template_path, sizeof(cfg.template_path));
+    }
+    if (opts.has_mock) cfg.embed_mock = opts.mock_embed;
+    if (opts.has_host) snprintf(cfg.embed_host, sizeof(cfg.embed_host), "%s", opts.host);
+    if (opts.has_port) cfg.embed_port = opts.port;
+    if (opts.has_model) snprintf(cfg.embed_model, sizeof(cfg.embed_model), "%s", opts.model);
+
+    if (!loaded_cfg && (!opts.config_path || !opts.config_path[0])) {
+        created_default_cfg = td3_config_create_default_file(&cfg);
+        if (created_default_cfg) {
+            fprintf(stderr, "td3: created default config at %s\n", cfg.config_path);
+        }
+    }
+
+    if (cfg.template_path[0]) {
+        td3_config_ensure_default_template(cfg.template_path, cfg.filename_is_h1);
+    }
+    uint32_t cur_font_size = td3_config_clamp_font_size(cfg.font_size);
+
     td3_corpus *corpus = NULL;
     td3_embed_provider *embedder = NULL;
     char cache_path[512] = {0};
 
     if (opts.dir_path) {
         fprintf(stderr, "td3: scanning '%s' (read-only)...\n", opts.dir_path);
-        corpus = td3_corpus_scan(opts.dir_path, opts.max_docs, 2400u);
+        corpus = td3_corpus_scan(opts.dir_path, opts.max_docs, cfg.max_chunk_chars);
         if (!corpus || corpus->node_count == 0) {
             fprintf(stderr, "td3: no markdown documents found in '%s'\n", opts.dir_path);
             td3_corpus_destroy(corpus);
@@ -1007,9 +1357,9 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr, "td3: found %zu docs (%zu chunk nodes)\n", corpus->doc_count, corpus->node_count);
 
-        embedder = opts.mock_embed
+        embedder = cfg.embed_mock
             ? td3_embed_mock_create(64u)
-            : td3_embed_http_create(opts.host, opts.port, opts.model);
+            : td3_embed_http_create(cfg.embed_host, cfg.embed_port, cfg.embed_model);
 
         td3_cache_path_for_dir(opts.dir_path, cache_path, sizeof(cache_path));
         bool *matched = NULL;
@@ -1109,7 +1459,7 @@ int main(int argc, char **argv) {
     }
 
     td3_font_set fonts;
-    if (!td3_font_set_init(&fonts, font_sys, 4096u)) {
+    if (!td3_font_set_init_ex(&fonts, font_sys, 4096u, cur_font_size, cfg.font_serif, cfg.font_mono)) {
         fprintf(stderr, "td3: failed to initialize system font set\n");
         td3_font_system_destroy(font_sys);
         td3_free(tree_rows);
@@ -1159,7 +1509,15 @@ int main(int argc, char **argv) {
         single_doc = td3_parse_document(doc_src, doc_len, &single_arena);
         char single_dir[1024];
         path_dirname(opts.file_path ? opts.file_path : ".", single_dir, sizeof(single_dir));
-        single_layout = td3_layout_document_ex(single_doc, &fonts, 780.0f, single_dir, NULL, &single_arena);
+        char single_stem[256] = {0};
+        if (opts.file_path) path_stem(opts.file_path, single_stem, sizeof(single_stem));
+        td3_layout_opts sl_opts = {
+            .base_dir = single_dir,
+            .root_dir = NULL,
+            .doc_title = single_stem[0] ? single_stem : NULL,
+            .filename_is_h1 = cfg.filename_is_h1 && single_stem[0] != '\0',
+        };
+        single_layout = td3_layout_document_with_opts(single_doc, &fonts, 780.0f, &sl_opts, NULL, &single_arena);
     }
 
     cloud_doc_slot doc_cache[TD3_CLOUD_DOC_SLOTS];
@@ -1296,22 +1654,62 @@ int main(int argc, char **argv) {
     int32_t ime_cx_log = 16;
     int32_t ime_cy_log = 10;
 
-    char default_template[512] = {0};
-    const char *home_dir = getenv("HOME");
-    if (home_dir && home_dir[0]) {
-        snprintf(default_template, sizeof(default_template), "%s/.config/td3/template.md", home_dir);
-    }
-    const char *resolved_template = (opts.template_path && opts.template_path[0])
-        ? opts.template_path : default_template;
+    const char *resolved_template = cfg.template_path;
+    char hovered_link[512] = {0};
+    td3_link_kind hovered_link_kind = TD3_LINK_NONE;
 
-    enum { PROMPT_NONE = 0, PROMPT_NEW_NOTE = 1, PROMPT_NEW_FOLDER = 2 };
+    enum {
+        PROMPT_NONE = 0,
+        PROMPT_NEW_NOTE = 1,
+        PROMPT_NEW_FOLDER = 2,
+        PROMPT_RENAME_NOTE = 3,
+        PROMPT_MOVE_NOTE = 4,
+        PROMPT_DELETE_CONFIRM = 5
+    };
     int prompt_mode = PROMPT_NONE;
+    int64_t prompt_doc_idx = -1;
     char prompt_buf[256] = {0};
     size_t prompt_len = 0;
     char prompt_dir[512] = {0};
     char last_created_dir[512] = {0};
     char hud_notice[128] = {0};
     double hud_notice_until = 0.0;
+    if (created_default_cfg) {
+        snprintf(hud_notice, sizeof(hud_notice), "Created config.toml (F1 -> Open Config)");
+        hud_notice_until = now_sec() + 7.0;
+    }
+
+    /* M4: Command Palette */
+    td3_cmd_registry cmd_reg;
+    rebuild_cmd_registry(&cmd_reg, &cfg, corpus);
+    bool palette_open = false;
+    char palette_buf[128] = {0};
+    size_t palette_len = 0;
+    size_t palette_sel = 0;
+    size_t palette_matches[32] = {0};
+    size_t palette_match_count = 0;
+
+    /* M7: External command output panel */
+    ext_cmd_job ext_job;
+    ext_cmd_job_init(&ext_job);
+    td3_arena panel_arena;
+    td3_arena_init(&panel_arena, 64u * 1024u);
+    td3_box *panel_layout = NULL;
+    bool panel_open = false;
+    float panel_scroll_y = 0.0f;
+    char panel_title[128] = {0};
+
+    /* M5: [[Wikilink]] Auto-Complete */
+    bool wl_ac_active = false;
+    bool wl_ac_dismissed = false;
+    size_t wl_ac_open_pos = 0;
+    size_t wl_ac_last_open = SIZE_MAX;
+    uint64_t wl_ac_cached_rev = UINT64_MAX;
+    size_t wl_ac_cached_cursor = SIZE_MAX;
+    size_t wl_ac_sel = 0;
+    int64_t wl_ac_docs[8] = {0};
+    size_t wl_ac_count = 0;
+    bool wl_ac_has_closing = false;
 
     reembed_job reembed;
     reembed_job_init(&reembed);
@@ -1464,7 +1862,354 @@ int main(int argc, char **argv) {
         td3_wl_consume_input(wl, &in);
         bool over_left = (split_x > 0 && in.pointer_fb_x < (float)split_x);
 
-        if (prompt_mode != PROMPT_NONE) {
+        if (in.key_ctrl_plus || in.key_ctrl_minus || in.key_ctrl_zero) {
+            uint32_t next_px = cur_font_size;
+            if (in.key_ctrl_zero) {
+                next_px = td3_config_clamp_font_size(cfg.font_size);
+            } else if (in.key_ctrl_plus) {
+                next_px = td3_config_clamp_font_size(cur_font_size + 2u);
+            } else if (in.key_ctrl_minus) {
+                next_px = td3_config_clamp_font_size(cur_font_size > 2u ? (cur_font_size - 2u) : 12u);
+            }
+            if (next_px != cur_font_size &&
+                reload_font_set(&fonts, font_sys, &ui_sans_face, &ui_mono_face, &cur_ui_scale,
+                                next_px, &cfg, doc_cache, TD3_CLOUD_DOC_SLOTS, &edit_layout_rev)) {
+                cur_font_size = next_px;
+                if (!corpus && single_doc) {
+                    char single_dir[1024];
+                    path_dirname(opts.file_path ? opts.file_path : ".", single_dir, sizeof(single_dir));
+                    char single_stem[256] = {0};
+                    if (opts.file_path) path_stem(opts.file_path, single_stem, sizeof(single_stem));
+                    td3_layout_opts sl_opts = {
+                        .base_dir = single_dir,
+                        .root_dir = NULL,
+                        .doc_title = single_stem[0] ? single_stem : NULL,
+                        .filename_is_h1 = cfg.filename_is_h1 && single_stem[0] != '\0',
+                    };
+                    single_layout = td3_layout_document_with_opts(single_doc, &fonts, 780.0f, &sl_opts, NULL, &single_arena);
+                }
+                snprintf(hud_notice, sizeof(hud_notice), "Font size: %upx", cur_font_size);
+                hud_notice_until = now + 2.0;
+            }
+        }
+
+        /* Poll M7 external command worker */
+        if (ext_job.active) {
+            bool ext_done = false;
+            pthread_mutex_lock(&ext_job.mu);
+            ext_done = ext_job.done;
+            pthread_mutex_unlock(&ext_job.mu);
+            if (ext_done) {
+                char out_mode[24];
+                int ecode = ext_job.exit_code;
+                int64_t edi = ext_job.target_doc_idx;
+                char etitle[128];
+                snprintf(out_mode, sizeof(out_mode), "%s", ext_job.output_mode);
+                snprintf(etitle, sizeof(etitle), "%s", ext_job.title);
+                char *ebuf = ext_job.stdout_buf;
+                size_t elen = ext_job.stdout_len;
+                ext_job.stdout_buf = NULL;
+                ext_job.stdout_len = 0;
+                ext_cmd_job_finish(&ext_job);
+
+                if (strcmp(out_mode, "panel") == 0) {
+                    td3_arena_reset(&panel_arena);
+                    const char *md_src = (ebuf && elen > 0) ? ebuf : "(no output)\n";
+                    size_t md_len = (ebuf && elen > 0) ? elen : strlen(md_src);
+                    char *pcopy = (char *)td3_arena_alloc(&panel_arena, md_len + 1u, 1u);
+                    memcpy(pcopy, md_src, md_len + 1u);
+                    td3_doc *pdoc = td3_parse_document(pcopy, md_len, &panel_arena);
+                    panel_layout = td3_layout_document_ex(pdoc, &fonts, 700.0f, NULL, corpus ? corpus->root_dir : NULL, &panel_arena);
+                    snprintf(panel_title, sizeof(panel_title), "%.96s (exit %d)", etitle, ecode);
+                    panel_scroll_y = 0.0f;
+                    panel_open = true;
+                } else if (strcmp(out_mode, "reload_doc") == 0 && corpus && edi >= 0 && (size_t)edi < corpus->doc_count) {
+                    cloud_doc_cache_invalidate(doc_cache, TD3_CLOUD_DOC_SLOTS, edi);
+                    size_t flen = 0;
+                    char *rb = read_file_readonly(corpus->docs[edi].path, &flen);
+                    if (rb) {
+                        uint64_t old_h = corpus->docs[edi].content_hash;
+                        uint64_t new_h = td3_fnv1a_64(rb, flen);
+                        if (new_h != old_h) {
+                            (void)td3_corpus_refresh_doc(corpus, edi, rb, flen);
+                            if (editor.loaded && editor.doc_idx == edi && !editor.dirty) {
+                                td3_editor_load(&editor, corpus->docs[edi].path, edi, rb, flen);
+                                edit_layout_rev = UINT64_MAX;
+                            }
+                            if (embedder && corpus->embed_dim > 0 && corpus->docs[edi].first_chunk < corpus->node_count) {
+                                reembed_job_start(&reembed, embedder, edi, corpus->docs[edi].first_chunk,
+                                                  corpus->embed_dim, rb, flen);
+                            }
+                        }
+                        td3_free(rb);
+                    }
+                    snprintf(hud_notice, sizeof(hud_notice), "%.96s done (exit %d)", etitle, ecode);
+                    hud_notice_until = now + 2.5;
+                } else {
+                    if (ebuf && elen > 0) {
+                        char first[96];
+                        size_t fl = 0;
+                        while (fl < elen && fl + 1u < sizeof(first) && ebuf[fl] != '\n' && ebuf[fl] != '\r') {
+                            first[fl] = ebuf[fl];
+                            fl++;
+                        }
+                        first[fl] = '\0';
+                        snprintf(hud_notice, sizeof(hud_notice), "%s", first[0] ? first : etitle);
+                    } else {
+                        snprintf(hud_notice, sizeof(hud_notice), "%.96s (exit %d)", etitle, ecode);
+                    }
+                    hud_notice_until = now + 3.0;
+                }
+                td3_free(ebuf);
+            }
+        }
+
+        if (panel_open) {
+            if (in.key_escape) {
+                panel_open = false;
+            } else {
+                if (in.scroll_dy != 0.0f) panel_scroll_y += in.scroll_dy * 42.0f;
+                if (in.arrow_down_press) panel_scroll_y += 48.0f;
+                if (in.arrow_up_press) panel_scroll_y -= 48.0f;
+                if (in.key_page_down) panel_scroll_y += 620.0f * dt;
+                if (in.key_page_up) panel_scroll_y -= 620.0f * dt;
+                if (panel_scroll_y < 0.0f) panel_scroll_y = 0.0f;
+            }
+        } else if (in.key_ctrl_shift_p || in.key_f1) {
+            palette_open = !palette_open;
+            if (palette_open) {
+                palette_len = 0;
+                palette_buf[0] = '\0';
+                palette_sel = 0;
+                search_active = false;
+                prompt_mode = PROMPT_NONE;
+                uint32_t aw = (corpus ? TD3_WHEN_CLOUD_MODE : 0u) |
+                              (selected_node >= 0 ? TD3_WHEN_HAS_FOCUSED_DOC : 0u) |
+                              (edit_mode ? TD3_WHEN_EDIT_MODE : 0u) |
+                              (tree_open ? TD3_WHEN_SIDEBAR_OPEN : 0u);
+                palette_match_count = td3_cmd_registry_filter(&cmd_reg, palette_buf, aw, palette_matches, 32u);
+            }
+        } else if (palette_open) {
+            uint32_t aw = (corpus ? TD3_WHEN_CLOUD_MODE : 0u) |
+                          (selected_node >= 0 ? TD3_WHEN_HAS_FOCUSED_DOC : 0u) |
+                          (edit_mode ? TD3_WHEN_EDIT_MODE : 0u) |
+                          (tree_open ? TD3_WHEN_SIDEBAR_OPEN : 0u);
+            bool refilter = false;
+            if (in.key_escape) {
+                palette_open = false;
+            } else if (in.key_backspace) {
+                while (palette_len > 0 && ((unsigned char)palette_buf[palette_len - 1u] & 0xC0u) == 0x80u) {
+                    palette_len--;
+                }
+                if (palette_len > 0) palette_len--;
+                palette_buf[palette_len] = '\0';
+                refilter = true;
+            } else if (in.arrow_down_press && palette_match_count > 0) {
+                palette_sel = (palette_sel + 1u) % palette_match_count;
+            } else if (in.arrow_up_press && palette_match_count > 0) {
+                palette_sel = (palette_sel + palette_match_count - 1u) % palette_match_count;
+            } else if (in.key_enter) {
+                palette_open = false;
+                if (palette_match_count > 0 && palette_sel < palette_match_count) {
+                    const td3_cmd_entry *ce = &cmd_reg.entries[palette_matches[palette_sel]];
+                    switch (ce->action) {
+                        case TD3_ACT_NEW_NOTE:
+                            if (corpus) {
+                                resolve_target_folder(corpus, file_tree, tree_cursor_node, selected_node,
+                                                      last_created_dir, prompt_dir, sizeof(prompt_dir));
+                                prompt_mode = PROMPT_NEW_NOTE;
+                                prompt_len = 0;
+                                prompt_buf[0] = '\0';
+                            }
+                            break;
+                        case TD3_ACT_NEW_FOLDER:
+                            if (corpus) {
+                                resolve_target_folder(corpus, file_tree, tree_cursor_node, selected_node,
+                                                      last_created_dir, prompt_dir, sizeof(prompt_dir));
+                                prompt_mode = PROMPT_NEW_FOLDER;
+                                prompt_len = 0;
+                                prompt_buf[0] = '\0';
+                            }
+                            break;
+                        case TD3_ACT_FONT_INC: {
+                            uint32_t next_px = td3_config_clamp_font_size(cur_font_size + 2u);
+                            if (next_px != cur_font_size &&
+                                reload_font_set(&fonts, font_sys, &ui_sans_face, &ui_mono_face, &cur_ui_scale,
+                                                next_px, &cfg, doc_cache, TD3_CLOUD_DOC_SLOTS, &edit_layout_rev)) {
+                                cur_font_size = next_px;
+                                snprintf(hud_notice, sizeof(hud_notice), "Font size: %upx", cur_font_size);
+                                hud_notice_until = now + 2.0;
+                            }
+                            break;
+                        }
+                        case TD3_ACT_FONT_DEC: {
+                            uint32_t next_px = td3_config_clamp_font_size(cur_font_size > 2u ? (cur_font_size - 2u) : 12u);
+                            if (next_px != cur_font_size &&
+                                reload_font_set(&fonts, font_sys, &ui_sans_face, &ui_mono_face, &cur_ui_scale,
+                                                next_px, &cfg, doc_cache, TD3_CLOUD_DOC_SLOTS, &edit_layout_rev)) {
+                                cur_font_size = next_px;
+                                snprintf(hud_notice, sizeof(hud_notice), "Font size: %upx", cur_font_size);
+                                hud_notice_until = now + 2.0;
+                            }
+                            break;
+                        }
+                        case TD3_ACT_FONT_RESET: {
+                            uint32_t next_px = td3_config_clamp_font_size(cfg.font_size);
+                            if (next_px != cur_font_size &&
+                                reload_font_set(&fonts, font_sys, &ui_sans_face, &ui_mono_face, &cur_ui_scale,
+                                                next_px, &cfg, doc_cache, TD3_CLOUD_DOC_SLOTS, &edit_layout_rev)) {
+                                cur_font_size = next_px;
+                                snprintf(hud_notice, sizeof(hud_notice), "Font size: %upx", cur_font_size);
+                                hud_notice_until = now + 2.0;
+                            }
+                            break;
+                        }
+                        case TD3_ACT_TOGGLE_SIDEBAR:
+                            if (corpus) tree_open = !tree_open;
+                            break;
+                        case TD3_ACT_TOGGLE_CAPTIONS:
+                            if (corpus) show_region_labels = !show_region_labels;
+                            break;
+                        case TD3_ACT_RELOAD_NOTE:
+                            if (corpus && selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
+                                int64_t rdi = (int64_t)corpus->nodes[selected_node].doc_idx;
+                                if (editor.loaded && editor.doc_idx == rdi && editor.dirty) {
+                                    snprintf(hud_notice, sizeof(hud_notice), "Note has unsaved edits (Ctrl+S first)");
+                                } else {
+                                    cloud_doc_cache_invalidate(doc_cache, TD3_CLOUD_DOC_SLOTS, rdi);
+                                    if (editor.loaded && editor.doc_idx == rdi) {
+                                        size_t flen = 0;
+                                        char *rb = read_file_readonly(corpus->docs[rdi].path, &flen);
+                                        if (rb) {
+                                            td3_editor_load(&editor, corpus->docs[rdi].path, rdi, rb, flen);
+                                            td3_free(rb);
+                                            edit_layout_rev = UINT64_MAX;
+                                        }
+                                    }
+                                    snprintf(hud_notice, sizeof(hud_notice), "Reloaded note");
+                                }
+                                hud_notice_until = now + 2.0;
+                            }
+                            break;
+                        case TD3_ACT_RELOAD_CONFIG: {
+                            uint32_t old_px = cur_font_size;
+                            char prev_path[1024];
+                            snprintf(prev_path, sizeof(prev_path), "%s", cfg.config_path);
+                            td3_config_init_defaults(&cfg);
+                            if (td3_config_load_file(&cfg, prev_path)) {
+                                uint32_t new_px = td3_config_clamp_font_size(cfg.font_size);
+                                if (new_px != old_px) {
+                                    if (reload_font_set(&fonts, font_sys, &ui_sans_face, &ui_mono_face, &cur_ui_scale,
+                                                        new_px, &cfg, doc_cache, TD3_CLOUD_DOC_SLOTS, &edit_layout_rev)) {
+                                        cur_font_size = new_px;
+                                    }
+                                }
+                                rebuild_cmd_registry(&cmd_reg, &cfg, corpus);
+                                snprintf(hud_notice, sizeof(hud_notice), "Config reloaded");
+                            } else {
+                                snprintf(hud_notice, sizeof(hud_notice), "No config file found; defaults active");
+                            }
+                            hud_notice_until = now + 2.5;
+                            break;
+                        }
+                        case TD3_ACT_OPEN_CONFIG: {
+                            if (cfg.config_path[0]) {
+                                char url[1100];
+                                snprintf(url, sizeof(url), "file://%s", cfg.config_path);
+                                (void)open_external_url(&cfg, url);
+                                snprintf(hud_notice, sizeof(hud_notice), "Opened config");
+                                hud_notice_until = now + 2.0;
+                            }
+                            break;
+                        }
+                        case TD3_ACT_GLOBAL_RELAYOUT:
+                            if (corpus && corpus->embeddings && corpus->embed_dim > 0) {
+                                td3_vec3 *pos = (td3_vec3 *)td3_alloc(corpus->node_count * sizeof(td3_vec3));
+                                uint32_t *cls = (uint32_t *)td3_alloc(corpus->node_count * sizeof(uint32_t));
+                                td3_umap_fit_3d(corpus->embeddings, corpus->node_count, corpus->embed_dim, 15u, 0u, pos, cls);
+                                for (size_t i = 0; i < corpus->node_count; ++i) {
+                                    corpus->nodes[i].pos3d = pos[i];
+                                    corpus->nodes[i].cluster_id = cls[i];
+                                }
+                                td3_free(cls);
+                                td3_free(pos);
+                                if (cache_path[0]) td3_cache_save(cache_path, corpus);
+                                region_count = td3_corpus_compute_regions(corpus, regions, TD3_MAX_REGIONS);
+                                subregion_count = td3_corpus_compute_subregions(corpus, subregions, TD3_MAX_SUB_REGIONS);
+                                snprintf(hud_notice, sizeof(hud_notice), "UMAP re-layout complete");
+                                hud_notice_until = now + 2.5;
+                            }
+                            break;
+                        case TD3_ACT_RENAME_NOTE:
+                            if (corpus && selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
+                                int64_t rdi = (int64_t)corpus->nodes[selected_node].doc_idx;
+                                if (!corpus->docs[rdi].deleted) {
+                                    prompt_doc_idx = rdi;
+                                    path_stem(corpus->docs[rdi].rel_path, prompt_buf, sizeof(prompt_buf));
+                                    prompt_len = strlen(prompt_buf);
+                                    prompt_mode = PROMPT_RENAME_NOTE;
+                                }
+                            }
+                            break;
+                        case TD3_ACT_MOVE_NOTE:
+                            if (corpus && selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
+                                int64_t mdi = (int64_t)corpus->nodes[selected_node].doc_idx;
+                                if (!corpus->docs[mdi].deleted) {
+                                    prompt_doc_idx = mdi;
+                                    prompt_dir[0] = '\0';
+                                    const char *sl = strrchr(corpus->docs[mdi].rel_path, '/');
+                                    if (sl) {
+                                        size_t dl = (size_t)(sl - corpus->docs[mdi].rel_path);
+                                        if (dl >= sizeof(prompt_dir)) dl = sizeof(prompt_dir) - 1u;
+                                        memcpy(prompt_dir, corpus->docs[mdi].rel_path, dl);
+                                        prompt_dir[dl] = '\0';
+                                    }
+                                    snprintf(prompt_buf, sizeof(prompt_buf), "%.255s", prompt_dir);
+                                    prompt_len = strlen(prompt_buf);
+                                    prompt_mode = PROMPT_MOVE_NOTE;
+                                }
+                            }
+                            break;
+                        case TD3_ACT_DELETE_NOTE:
+                            if (corpus && selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
+                                int64_t ddi = (int64_t)corpus->nodes[selected_node].doc_idx;
+                                if (!corpus->docs[ddi].deleted) {
+                                    prompt_doc_idx = ddi;
+                                    prompt_buf[0] = '\0';
+                                    prompt_len = 0;
+                                    prompt_mode = PROMPT_DELETE_CONFIRM;
+                                }
+                            }
+                            break;
+                        case TD3_ACT_EXTERNAL:
+                            if (ce->ext_index >= 0 && (size_t)ce->ext_index < cfg.ext_command_count) {
+                                int64_t edi = (corpus && selected_node >= 0 && (size_t)selected_node < corpus->node_count)
+                                    ? (int64_t)corpus->nodes[selected_node].doc_idx : -1;
+                                if (ext_cmd_job_start(&ext_job, &cfg.ext_commands[ce->ext_index], corpus, edi)) {
+                                    snprintf(hud_notice, sizeof(hud_notice), "Running: %.90s...", ce->title);
+                                } else {
+                                    snprintf(hud_notice, sizeof(hud_notice), "External command busy");
+                                }
+                                hud_notice_until = now + 2.5;
+                            }
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            } else if (in.text_len > 0) {
+                size_t avail = sizeof(palette_buf) - 1u - palette_len;
+                size_t copy = in.text_len < avail ? in.text_len : avail;
+                memcpy(palette_buf + palette_len, in.text_buf, copy);
+                palette_len += copy;
+                palette_buf[palette_len] = '\0';
+                refilter = true;
+            }
+            if (refilter) {
+                palette_match_count = td3_cmd_registry_filter(&cmd_reg, palette_buf, aw, palette_matches, 32u);
+                palette_sel = 0;
+            }
+        } else if (prompt_mode != PROMPT_NONE) {
             if (in.key_escape) {
                 prompt_mode = PROMPT_NONE;
             } else if (in.key_backspace) {
@@ -1487,6 +2232,104 @@ int main(int argc, char **argv) {
                 while (*name && isspace((unsigned char)*name)) name++;
                 if (!name[0] || has_parent_traversal(name)) {
                     snprintf(hud_notice, sizeof(hud_notice), "Invalid name");
+                    hud_notice_until = now + 2.5;
+                    prompt_mode = PROMPT_NONE;
+                } else if (prompt_mode == PROMPT_RENAME_NOTE && corpus && prompt_doc_idx >= 0) {
+                    td3_rename_result rr;
+                    if (td3_fileops_rename(corpus, prompt_doc_idx, name, cfg.filename_is_h1, &rr)) {
+                        cloud_doc_cache_invalidate(doc_cache, TD3_CLOUD_DOC_SLOTS, prompt_doc_idx);
+                        for (size_t ui = 0; ui < rr.updated_doc_count; ++ui) {
+                            int64_t udi = rr.updated_docs[ui];
+                            cloud_doc_cache_invalidate(doc_cache, TD3_CLOUD_DOC_SLOTS, udi);
+                            if (editor.loaded && editor.doc_idx == udi && !editor.dirty) {
+                                size_t flen = 0;
+                                char *rb = read_file_readonly(corpus->docs[udi].path, &flen);
+                                if (rb) {
+                                    td3_editor_load(&editor, corpus->docs[udi].path, udi, rb, flen);
+                                    td3_free(rb);
+                                    edit_layout_rev = UINT64_MAX;
+                                }
+                            }
+                        }
+                        if (editor.loaded && editor.doc_idx == prompt_doc_idx) {
+                            snprintf(editor.path, sizeof(editor.path), "%s", corpus->docs[prompt_doc_idx].path);
+                            edit_layout_rev = UINT64_MAX;
+                        }
+                        td3_file_tree_destroy(file_tree);
+                        file_tree = td3_file_tree_build(corpus);
+                        td3_free(tree_rows);
+                        tree_rows = (file_tree && file_tree->node_count > 0)
+                            ? (int32_t *)td3_alloc(file_tree->node_count * sizeof(int32_t)) : NULL;
+                        if (cache_path[0]) td3_cache_save(cache_path, corpus);
+                        if (rr.links_updated > 0) {
+                            snprintf(hud_notice, sizeof(hud_notice), "Renamed; updated %zu links in %zu notes",
+                                     rr.links_updated, rr.docs_updated);
+                        } else {
+                            snprintf(hud_notice, sizeof(hud_notice), "Renamed note");
+                        }
+                    } else {
+                        snprintf(hud_notice, sizeof(hud_notice), "Rename failed: %.100s", rr.error);
+                    }
+                    hud_notice_until = now + 3.0;
+                    prompt_mode = PROMPT_NONE;
+                } else if (prompt_mode == PROMPT_MOVE_NOTE && corpus && prompt_doc_idx >= 0) {
+                    char merr[128] = {0};
+                    if (td3_fileops_move(corpus, prompt_doc_idx, name, merr, sizeof(merr))) {
+                        cloud_doc_cache_invalidate(doc_cache, TD3_CLOUD_DOC_SLOTS, prompt_doc_idx);
+                        if (editor.loaded && editor.doc_idx == prompt_doc_idx) {
+                            snprintf(editor.path, sizeof(editor.path), "%s", corpus->docs[prompt_doc_idx].path);
+                            if (!editor.dirty) {
+                                size_t flen = 0;
+                                char *rb = read_file_readonly(corpus->docs[prompt_doc_idx].path, &flen);
+                                if (rb) {
+                                    td3_editor_load(&editor, corpus->docs[prompt_doc_idx].path, prompt_doc_idx, rb, flen);
+                                    td3_free(rb);
+                                }
+                            }
+                            edit_layout_rev = UINT64_MAX;
+                        }
+                        td3_file_tree_destroy(file_tree);
+                        file_tree = td3_file_tree_build(corpus);
+                        td3_free(tree_rows);
+                        tree_rows = (file_tree && file_tree->node_count > 0)
+                            ? (int32_t *)td3_alloc(file_tree->node_count * sizeof(int32_t)) : NULL;
+                        if (cache_path[0]) td3_cache_save(cache_path, corpus);
+                        snprintf(hud_notice, sizeof(hud_notice), "Moved note");
+                    } else {
+                        snprintf(hud_notice, sizeof(hud_notice), "Move failed: %.100s", merr);
+                    }
+                    hud_notice_until = now + 3.0;
+                    prompt_mode = PROMPT_NONE;
+                } else if (prompt_mode == PROMPT_DELETE_CONFIRM && corpus && prompt_doc_idx >= 0) {
+                    if (name[0] == 'y' || name[0] == 'Y') {
+                        char derr[128] = {0};
+                        if (td3_fileops_delete(corpus, prompt_doc_idx, NULL, derr, sizeof(derr))) {
+                            cloud_doc_cache_invalidate(doc_cache, TD3_CLOUD_DOC_SLOTS, prompt_doc_idx);
+                            if (editor.loaded && editor.doc_idx == prompt_doc_idx) {
+                                editor.loaded = false;
+                                editor.dirty = false;
+                                edit_mode = false;
+                            }
+                            if (selected_node >= 0 && (size_t)selected_node < corpus->node_count &&
+                                (int64_t)corpus->nodes[selected_node].doc_idx == prompt_doc_idx) {
+                                selected_node = -1;
+                                focus_center_node = -1;
+                                focus_mode = false;
+                                locked_mode = false;
+                            }
+                            td3_file_tree_destroy(file_tree);
+                            file_tree = td3_file_tree_build(corpus);
+                            td3_free(tree_rows);
+                            tree_rows = (file_tree && file_tree->node_count > 0)
+                                ? (int32_t *)td3_alloc(file_tree->node_count * sizeof(int32_t)) : NULL;
+                            if (cache_path[0]) td3_cache_save(cache_path, corpus);
+                            snprintf(hud_notice, sizeof(hud_notice), "Moved to Trash");
+                        } else {
+                            snprintf(hud_notice, sizeof(hud_notice), "Delete failed: %.100s", derr);
+                        }
+                    } else {
+                        snprintf(hud_notice, sizeof(hud_notice), "Delete cancelled");
+                    }
                     hud_notice_until = now + 2.5;
                     prompt_mode = PROMPT_NONE;
                 } else if (prompt_mode == PROMPT_NEW_FOLDER && corpus) {
@@ -1552,7 +2395,7 @@ int main(int argc, char **argv) {
                         }
 
                         size_t content_len = 0;
-                        char *content = td3_render_doc_template(resolved_template, rel_dir, title, &content_len);
+                        char *content = td3_render_doc_template_ex(resolved_template, rel_dir, title, cfg.filename_is_h1, &content_len);
 
                         char tmp_path[1440];
                         snprintf(tmp_path, sizeof(tmp_path), "%s.td3tmp.%ld", abs_path, (long)getpid());
@@ -1649,9 +2492,41 @@ int main(int argc, char **argv) {
                 }
             }
         } else if (edit_mode) {
-            if (in.key_escape) {
+            bool ac_handled = false;
+            if (wl_ac_active && wl_ac_count > 0 && !wl_ac_dismissed) {
+                if (in.key_escape) {
+                    wl_ac_dismissed = true;
+                    ac_handled = true;
+                } else if (in.arrow_down_press) {
+                    wl_ac_sel = (wl_ac_sel + 1u) % wl_ac_count;
+                    ac_handled = true;
+                } else if (in.arrow_up_press) {
+                    wl_ac_sel = (wl_ac_sel + wl_ac_count - 1u) % wl_ac_count;
+                    ac_handled = true;
+                } else if (in.toggle_mode || in.key_enter) {
+                    if (wl_ac_sel < wl_ac_count) {
+                        int64_t tdi = wl_ac_docs[wl_ac_sel];
+                        if (corpus && tdi >= 0 && (size_t)tdi < corpus->doc_count) {
+                            td3_wikilink_ac_apply(&editor, wl_ac_open_pos, wl_ac_has_closing,
+                                                  corpus->docs[tdi].title);
+                            edit_scroll_to_cursor = true;
+                        }
+                    }
+                    wl_ac_active = false;
+                    wl_ac_count = 0;
+                    wl_ac_dismissed = false;
+                    wl_ac_cached_rev = UINT64_MAX;
+                    wl_ac_cached_cursor = SIZE_MAX;
+                    ac_handled = true;
+                }
+            }
+            if (!ac_handled && in.key_escape) {
                 edit_mode = false;
-            } else {
+                wl_ac_active = false;
+                wl_ac_dismissed = false;
+                wl_ac_cached_rev = UINT64_MAX;
+                wl_ac_cached_cursor = SIZE_MAX;
+            } else if (!ac_handled) {
                 size_t prev_cur = editor.cursor;
                 uint64_t prev_rev = editor.revision;
                 if (in.key_ctrl_s) {
@@ -1680,6 +2555,68 @@ int main(int argc, char **argv) {
                 if (editor.cursor != prev_cur || editor.revision != prev_rev) {
                     edit_scroll_to_cursor = true;
                 }
+            }
+            /* Refresh [[wikilink]] autocomplete candidates only when editor rev/cursor changes */
+            if (edit_mode && corpus && editor.loaded) {
+                if (editor.revision != wl_ac_cached_rev || editor.cursor != wl_ac_cached_cursor) {
+                    wl_ac_cached_rev = editor.revision;
+                    wl_ac_cached_cursor = editor.cursor;
+                    const char *ac_pref = NULL;
+                    size_t ac_plen = 0;
+                    size_t open_p = 0;
+                    bool has_cl = false;
+                    if (td3_wikilink_ac_extract(editor.text, editor.len, editor.cursor,
+                                                &open_p, &ac_pref, &ac_plen, &has_cl)) {
+                        if (open_p != wl_ac_last_open || in.text_len > 0) {
+                            wl_ac_dismissed = false;
+                            wl_ac_sel = 0;
+                        }
+                        wl_ac_last_open = open_p;
+                        wl_ac_open_pos = open_p;
+                        wl_ac_has_closing = has_cl;
+                        wl_ac_active = !wl_ac_dismissed;
+                        if (wl_ac_active) {
+                            char qbuf[128];
+                            size_t qn = ac_plen < sizeof(qbuf) - 1u ? ac_plen : sizeof(qbuf) - 1u;
+                            memcpy(qbuf, ac_pref, qn);
+                            qbuf[qn] = '\0';
+                            int best_scores[8];
+                            size_t bc = 0;
+                            for (size_t di = 0; di < corpus->doc_count; ++di) {
+                                if (corpus->docs[di].deleted) continue;
+                                const char *tt = corpus->docs[di].title;
+                                if (!tt || !tt[0]) continue;
+                                int sc = td3_fuzzy_match(qbuf, tt);
+                                if (sc <= 0) continue;
+                                if ((int64_t)di == editor.doc_idx && sc > 1) sc -= 1;
+                                if (bc < 8u || sc > best_scores[bc - 1u]) {
+                                    size_t pos = bc < 8u ? bc++ : 7u;
+                                    while (pos > 0 && best_scores[pos - 1u] < sc) {
+                                        best_scores[pos] = best_scores[pos - 1u];
+                                        wl_ac_docs[pos] = wl_ac_docs[pos - 1u];
+                                        pos--;
+                                    }
+                                    best_scores[pos] = sc;
+                                    wl_ac_docs[pos] = (int64_t)di;
+                                }
+                            }
+                            wl_ac_count = bc;
+                            if (wl_ac_sel >= wl_ac_count) wl_ac_sel = 0;
+                        } else {
+                            wl_ac_count = 0;
+                        }
+                    } else {
+                        wl_ac_active = false;
+                        wl_ac_dismissed = false;
+                        wl_ac_last_open = SIZE_MAX;
+                        wl_ac_count = 0;
+                    }
+                }
+            } else {
+                wl_ac_active = false;
+                wl_ac_count = 0;
+                wl_ac_cached_rev = UINT64_MAX;
+                wl_ac_cached_cursor = SIZE_MAX;
             }
             if (corpus) {
                 if (!over_left && in.scroll_dy != 0.0f) card_scroll_y += in.scroll_dy * 48.0f;
@@ -1921,6 +2858,22 @@ int main(int argc, char **argv) {
                 prompt_buf[0] = '\0';
                 prompt_len = 0;
                 prompt_mode = PROMPT_NEW_FOLDER;
+            } else if (in.key_f2 && corpus && selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
+                int64_t rdi = (int64_t)corpus->nodes[selected_node].doc_idx;
+                if (!corpus->docs[rdi].deleted) {
+                    prompt_doc_idx = rdi;
+                    path_stem(corpus->docs[rdi].rel_path, prompt_buf, sizeof(prompt_buf));
+                    prompt_len = strlen(prompt_buf);
+                    prompt_mode = PROMPT_RENAME_NOTE;
+                }
+            } else if (in.key_delete && corpus && selected_node >= 0 && (size_t)selected_node < corpus->node_count) {
+                int64_t ddi = (int64_t)corpus->nodes[selected_node].doc_idx;
+                if (!corpus->docs[ddi].deleted) {
+                    prompt_doc_idx = ddi;
+                    prompt_buf[0] = '\0';
+                    prompt_len = 0;
+                    prompt_mode = PROMPT_DELETE_CONFIRM;
+                }
             }
             if (in.key_slash && corpus) {
                 search_active = true;
@@ -2287,7 +3240,10 @@ int main(int argc, char **argv) {
             if (target_move <= 0.0f && move_blend < 0.005f) move_blend = 0.0f;
         }
 
-        if (prompt_mode != PROMPT_NONE) {
+        if (palette_open) {
+            int32_t ti_cx_log = 16 + (int32_t)(4u + palette_len) * 9;
+            td3_wl_set_text_input(wl, true, ti_cx_log, 64, 2, 22);
+        } else if (prompt_mode != PROMPT_NONE) {
             int32_t ti_cx_log = 16 + (int32_t)(18u + prompt_len) * 9;
             td3_wl_set_text_input(wl, true, ti_cx_log, 10, 2, 22);
         } else if (search_active) {
@@ -2307,6 +3263,35 @@ int main(int argc, char **argv) {
         /* Spatial picking: check [[wikilink]] on active 3D card first, then front-most card box, then points */
         if (corpus && !over_left && (in.click_event || in.double_click)) {
             bool consumed_link = false;
+            hovered_link[0] = '\0';
+            hovered_link_kind = TD3_LINK_NONE;
+            if (active_card_valid && active_card_layout && !in.click_event) {
+                float hlocal_x = in.pointer_fb_x - (float)split_x;
+                if (hlocal_x >= 0.0f && hlocal_x < (float)right_w) {
+                    float hndc_x = (hlocal_x / (float)right_w) * 2.0f - 1.0f;
+                    float hndc_y = (in.pointer_fb_y / (float)fb_h) * 2.0f - 1.0f;
+                    td3_vec3 hray = td3_fly_camera_ray(&fly_cam, hndc_x, hndc_y, right_aspect);
+                    td3_vec3 hc_norm = td3_vec3_normalize(td3_vec3_cross(active_card_right, td3_vec3_scale(active_card_down, -1.0f)));
+                    float hdenom = td3_vec3_dot(hray, hc_norm);
+                    if (fabsf(hdenom) > 1e-4f) {
+                        float ht = td3_vec3_dot(td3_vec3_sub(active_card_origin, fly_cam.pos), hc_norm) / hdenom;
+                        if (ht > 0.05f) {
+                            td3_vec3 hhp = td3_vec3_add(fly_cam.pos, td3_vec3_scale(hray, ht));
+                            td3_vec3 hrel = td3_vec3_sub(hhp, active_card_origin);
+                            float hlx = td3_vec3_dot(hrel, active_card_right) / active_card_scale;
+                            float hly = td3_vec3_dot(hrel, active_card_down) / active_card_scale;
+                            if (hlx >= 0.0f && hlx <= active_card_layout->width && hly >= 0.0f && hly <= active_card_view_h) {
+                                td3_link_kind hlk = TD3_LINK_NONE;
+                                const char *htgt = td3_layout_hit_test_link_ex(active_card_layout, hlx, hly + active_card_scroll_y, &hlk);
+                                if (htgt && htgt[0]) {
+                                    snprintf(hovered_link, sizeof(hovered_link), "%s", htgt);
+                                    hovered_link_kind = hlk;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (in.click_event && !in.double_click && active_card_valid && active_card_layout) {
                 float local_x = in.click_x - (float)split_x;
                 float ndc_x = (local_x / (float)right_w) * 2.0f - 1.0f;
@@ -2322,8 +3307,23 @@ int main(int argc, char **argv) {
                         float lx = td3_vec3_dot(rel, active_card_right) / active_card_scale;
                         float ly = td3_vec3_dot(rel, active_card_down) / active_card_scale;
                         if (lx >= 0.0f && lx <= active_card_layout->width && ly >= 0.0f && ly <= active_card_view_h) {
-                            const char *target = td3_layout_hit_test_link(active_card_layout, lx, ly + active_card_scroll_y);
-                            if (target && strncmp(target, "http://", 7) != 0 && strncmp(target, "https://", 8) != 0) {
+                            td3_link_kind lkind = TD3_LINK_NONE;
+                            const char *target = td3_layout_hit_test_link_ex(active_card_layout, lx, ly + active_card_scroll_y, &lkind);
+                            bool is_ext = target && (lkind == TD3_LINK_EXTERNAL ||
+                                                     strncmp(target, "http://", 7) == 0 ||
+                                                     strncmp(target, "https://", 8) == 0 ||
+                                                     strncmp(target, "calibre://", 10) == 0 ||
+                                                     strncmp(target, "mailto:", 7) == 0);
+                            if (is_ext) {
+                                if (open_external_url(&cfg, target)) {
+                                    snprintf(hud_notice, sizeof(hud_notice), "Opened: %.110s", target);
+                                    hud_notice_until = now + 2.5;
+                                } else {
+                                    snprintf(hud_notice, sizeof(hud_notice), "Link blocked: %.100s", target);
+                                    hud_notice_until = now + 2.5;
+                                }
+                                consumed_link = true;
+                            } else if (target) {
                                 int64_t tdoc = td3_corpus_resolve_wikilink(corpus, target);
                                 if (tdoc >= 0 && (size_t)tdoc < corpus->doc_count) {
                                     if (editor.loaded && editor.dirty && editor.doc_idx != tdoc) {
@@ -2654,7 +3654,7 @@ int main(int argc, char **argv) {
                         bool did = false;
                         td3_box *clayout = cloud_doc_cache_get(
                             doc_cache, TD3_CLOUD_DOC_SLOTS, nc->doc_idx, frame_num,
-                            &fonts, corpus, loads_this_frame < 6, &did
+                            &fonts, corpus, cfg.filename_is_h1, loads_this_frame < 6, &did
                         );
                         if (did) loads_this_frame++;
                         if (!clayout) continue;
@@ -2738,7 +3738,7 @@ int main(int argc, char **argv) {
                     bool did_sel = false;
                     td3_box *slayout = cloud_doc_cache_get(
                         doc_cache, TD3_CLOUD_DOC_SLOTS, center_doc_idx, frame_num,
-                        &fonts, corpus, true, &did_sel
+                        &fonts, corpus, cfg.filename_is_h1, true, &did_sel
                     );
                     if (did_sel) loads_this_frame++;
                     bool center_is_editing = (editor.loaded && editor.doc_idx == center_doc_idx && (edit_mode || editor.dirty));
@@ -2763,8 +3763,16 @@ int main(int argc, char **argv) {
                                 .preedit = in.preedit_buf,
                                 .preedit_len = in.preedit_len,
                             };
-                            edit_layout = td3_layout_document_live(edit_doc, &fonts, 660.0f, ed_dir,
-                                                                   corpus->root_dir, &edit_live_state, &edit_arena);
+                            char ed_stem[256];
+                            path_stem(corpus->docs[center_doc_idx].rel_path, ed_stem, sizeof(ed_stem));
+                            td3_layout_opts ed_lopts = {
+                                .base_dir = ed_dir,
+                                .root_dir = corpus->root_dir,
+                                .doc_title = ed_stem[0] ? ed_stem : corpus->docs[center_doc_idx].title,
+                                .filename_is_h1 = cfg.filename_is_h1,
+                            };
+                            edit_layout = td3_layout_document_with_opts(edit_doc, &fonts, 660.0f,
+                                                                        &ed_lopts, &edit_live_state, &edit_arena);
                             edit_layout_rev = editor.revision;
                             edit_layout_cursor = editor.cursor;
                             edit_layout_anchor = editor.anchor;
@@ -2999,7 +4007,7 @@ int main(int argc, char **argv) {
                         bool did = false;
                         td3_box *clayout = cloud_doc_cache_get(
                             doc_cache, TD3_CLOUD_DOC_SLOTS, cc->doc_idx, frame_num,
-                            &fonts, corpus, loads_this_frame < 6, &did
+                            &fonts, corpus, cfg.filename_is_h1, loads_this_frame < 6, &did
                         );
                         if (did) loads_this_frame++;
                         if (!clayout) continue;
@@ -3357,26 +4365,48 @@ int main(int argc, char **argv) {
             }
 
             char status[384];
-            if (prompt_mode == PROMPT_NEW_NOTE) {
+            if (hovered_link[0] && !search_active && prompt_mode == PROMPT_NONE) {
+                if (hovered_link_kind == TD3_LINK_EXTERNAL) {
+                    snprintf(status, sizeof(status), "External link: %.340s", hovered_link);
+                } else {
+                    snprintf(status, sizeof(status), "Wikilink: [[%.340s]]", hovered_link);
+                }
+            } else if (prompt_mode == PROMPT_NEW_NOTE) {
                 const char *dir_lbl = prompt_dir[0] ? prompt_dir : "/";
                 if (in.preedit_len > 0) {
                     snprintf(status, sizeof(status),
-                             "New Note [%s]: %s[%s]_   (Enter: Create & Edit | Esc: Cancel)",
+                             "New Note [%.120s]: %.120s[%.64s]_   (Enter: Create & Edit | Esc: Cancel)",
                              dir_lbl, prompt_buf, in.preedit_buf);
                 } else {
                     snprintf(status, sizeof(status),
-                             "New Note [%s]: %s_   (Enter: Create & Edit | Esc: Cancel)",
+                             "New Note [%.120s]: %.120s_   (Enter: Create & Edit | Esc: Cancel)",
                              dir_lbl, prompt_buf);
                 }
+            } else if (prompt_mode == PROMPT_RENAME_NOTE) {
+                size_t bl = corpus ? td3_corpus_backlink_count(corpus, prompt_doc_idx) : 0u;
+                snprintf(status, sizeof(status),
+                         "Rename (%zu backlinks): %.200s_   (Enter: Rename & Update Links | Esc: Cancel)",
+                         bl, prompt_buf);
+            } else if (prompt_mode == PROMPT_MOVE_NOTE) {
+                snprintf(status, sizeof(status),
+                         "Move to folder: %.200s_   (Enter: Move & Update YAML | Esc: Cancel)",
+                         prompt_buf);
+            } else if (prompt_mode == PROMPT_DELETE_CONFIRM) {
+                const char *dt_title = (corpus && prompt_doc_idx >= 0 && (size_t)prompt_doc_idx < corpus->doc_count && corpus->docs[prompt_doc_idx].title)
+                    ? corpus->docs[prompt_doc_idx].title : "note";
+                size_t bl = corpus ? td3_corpus_backlink_count(corpus, prompt_doc_idx) : 0u;
+                snprintf(status, sizeof(status),
+                         "Delete '%.80s' (%zu backlinks)? [y+Enter: Trash | Esc: Cancel]: %.16s_",
+                         dt_title, bl, prompt_buf);
             } else if (prompt_mode == PROMPT_NEW_FOLDER) {
                 const char *dir_lbl = prompt_dir[0] ? prompt_dir : "/";
                 if (in.preedit_len > 0) {
                     snprintf(status, sizeof(status),
-                             "New Folder [%s]: %s[%s]_   (Enter: Create | Esc: Cancel)",
+                             "New Folder [%.120s]: %.120s[%.64s]_   (Enter: Create | Esc: Cancel)",
                              dir_lbl, prompt_buf, in.preedit_buf);
                 } else {
                     snprintf(status, sizeof(status),
-                             "New Folder [%s]: %s_   (Enter: Create | Esc: Cancel)",
+                             "New Folder [%.120s]: %.120s_   (Enter: Create | Esc: Cancel)",
                              dir_lbl, prompt_buf);
                 }
             } else if (search_active) {
@@ -3438,6 +4468,165 @@ int main(int argc, char **argv) {
                                       16.0f * ui_scale, roundf(27.0f * ui_scale),
                                       (td3_vec4){0.86f, 0.91f, 0.98f, 0.96f},
                                       hud_t_buf + ht_count, 16384u - ht_count);
+
+            /* M7: External command Markdown output overlay panel */
+            if (panel_open && panel_layout) {
+                float ow = 760.0f * ui_scale;
+                if (ow > (float)fb_w - 60.0f) ow = (float)fb_w - 60.0f;
+                float oh = (float)fb_h - hud_h - 60.0f * ui_scale;
+                if (oh < 200.0f) oh = 200.0f;
+                float ox = ((float)fb_w - ow) * 0.5f;
+                float oy = hud_h + 24.0f * ui_scale;
+                float hdr_h = 34.0f * ui_scale;
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, ox - 2.0f, oy - 2.0f, ox + ow + 2.0f, oy + oh + 2.0f,
+                                   (td3_vec4){0.35f, 0.56f, 0.88f, 0.92f});
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, ox, oy, ox + ow, oy + oh,
+                                   (td3_vec4){0.08f, 0.11f, 0.16f, 0.97f});
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, ox, oy, ox + ow, oy + hdr_h,
+                                   (td3_vec4){0.12f, 0.17f, 0.25f, 1.0f});
+                char phdr[192];
+                snprintf(phdr, sizeof(phdr), "%.120s   (Scroll: Wheel/Arrows | Esc: Close)", panel_title);
+                ht_count += emit_hud_text(hud_sans, &frame_arena, phdr,
+                                          ox + 12.0f * ui_scale, oy + 22.0f * ui_scale,
+                                          (td3_vec4){0.94f, 0.97f, 1.0f, 1.0f},
+                                          hud_t_buf + ht_count, 16384u - ht_count);
+                size_t pr = 0, pt = 0, pi = 0;
+                td3_layout_emit_2d_ex(panel_layout, ox + 20.0f * ui_scale, oy + hdr_h + 12.0f * ui_scale - panel_scroll_y,
+                                      tmp_rects, max_rects, &pr, tmp_text, max_text, &pt,
+                                      img2d_buf, max_imgs, &pi);
+                for (size_t i = 0; i < pr && hr_count < 2048u; ++i) {
+                    hud_r_buf[hr_count++] = (td3_grid_vertex){tmp_rects[i].pos, tmp_rects[i].color};
+                }
+                for (size_t i = 0; i < pt && ht_count < 16384u; ++i) {
+                    hud_t_buf[ht_count++] = (td3_text_vertex){tmp_text[i].pos, tmp_text[i].uv, tmp_text[i].color};
+                }
+            }
+
+            /* M4: Command Palette overlay */
+            if (palette_open) {
+                float pw = 620.0f * ui_scale;
+                if (pw > (float)fb_w - 40.0f) pw = (float)fb_w - 40.0f;
+                float px = ((float)fb_w - pw) * 0.5f;
+                float py = hud_h + 12.0f * ui_scale;
+                float row_h = roundf(28.0f * ui_scale);
+                float inp_h = roundf(36.0f * ui_scale);
+                size_t show_n = palette_match_count < 10u ? palette_match_count : 10u;
+                size_t start_i = 0;
+                if (palette_sel >= 10u) start_i = palette_sel - 9u;
+                float ph = inp_h + (float)(show_n > 0 ? show_n : 1u) * row_h + 8.0f * ui_scale;
+
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, px - 2.0f, py - 2.0f, px + pw + 2.0f, py + ph + 2.0f,
+                                   (td3_vec4){0.35f, 0.56f, 0.88f, 0.92f});
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, px, py, px + pw, py + ph,
+                                   (td3_vec4){0.08f, 0.11f, 0.16f, 0.97f});
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, px + 4.0f * ui_scale, py + 4.0f * ui_scale,
+                                   px + pw - 4.0f * ui_scale, py + inp_h - 2.0f * ui_scale,
+                                   (td3_vec4){0.13f, 0.18f, 0.26f, 1.0f});
+                char pline[280];
+                if (in.preedit_len > 0) {
+                    snprintf(pline, sizeof(pline), "> %.120s[%.80s]_", palette_buf, in.preedit_buf);
+                } else {
+                    snprintf(pline, sizeof(pline), "> %.120s_", palette_buf);
+                }
+                ht_count += emit_hud_text(hud_mono, &frame_arena, pline,
+                                          px + 12.0f * ui_scale, py + 23.0f * ui_scale,
+                                          (td3_vec4){0.96f, 0.98f, 1.0f, 1.0f},
+                                          hud_t_buf + ht_count, 16384u - ht_count);
+
+                if (palette_match_count == 0) {
+                    ht_count += emit_hud_text(hud_sans, &frame_arena, "No matching commands",
+                                              px + 14.0f * ui_scale, py + inp_h + 20.0f * ui_scale,
+                                              (td3_vec4){0.62f, 0.68f, 0.78f, 0.9f},
+                                              hud_t_buf + ht_count, 16384u - ht_count);
+                } else {
+                    for (size_t k = 0; k < show_n && (start_i + k) < palette_match_count; ++k) {
+                        size_t mi = start_i + k;
+                        const td3_cmd_entry *ce = &cmd_reg.entries[palette_matches[mi]];
+                        float ry = py + inp_h + (float)k * row_h;
+                        if (mi == palette_sel) {
+                            emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u,
+                                               px + 4.0f * ui_scale, ry, px + pw - 4.0f * ui_scale, ry + row_h,
+                                               (td3_vec4){0.20f, 0.36f, 0.62f, 0.95f});
+                        }
+                        char rlbl[192];
+                        snprintf(rlbl, sizeof(rlbl), "%s: %s", ce->category, ce->title);
+                        ht_count += emit_hud_text(hud_sans, &frame_arena, rlbl,
+                                                  px + 14.0f * ui_scale, ry + 19.0f * ui_scale,
+                                                  (td3_vec4){0.92f, 0.95f, 1.0f, 1.0f},
+                                                  hud_t_buf + ht_count, 16384u - ht_count);
+                        if (ce->shortcut[0]) {
+                            float sw = (float)strlen(ce->shortcut) * 8.5f * ui_scale;
+                            ht_count += emit_hud_text(hud_mono, &frame_arena, ce->shortcut,
+                                                      px + pw - sw - 16.0f * ui_scale, ry + 19.0f * ui_scale,
+                                                      (td3_vec4){0.68f, 0.76f, 0.88f, 0.9f},
+                                                      hud_t_buf + ht_count, 16384u - ht_count);
+                        }
+                    }
+                }
+            }
+
+            /* M5: [[Wikilink]] Auto-Complete popup */
+            if (edit_mode && wl_ac_active && wl_ac_count > 0 && !palette_open) {
+                float acw = 420.0f * ui_scale;
+                if (acw > (float)fb_w - 16.0f) acw = (float)fb_w - 16.0f;
+                float rh = roundf(24.0f * ui_scale);
+                float ach = (float)wl_ac_count * rh + 8.0f * ui_scale;
+                float ax = (float)split_x + 24.0f * ui_scale;
+                float ay = hud_h + 60.0f * ui_scale;
+                if (active_card_valid && edit_live_state.out_has_cursor) {
+                    td3_vec3 cw = td3_vec3_add(
+                        active_card_origin,
+                        td3_vec3_add(
+                            td3_vec3_scale(active_card_right, edit_live_state.out_cursor_x * active_card_scale),
+                            td3_vec3_scale(active_card_down,
+                                           (edit_live_state.out_cursor_y + edit_live_state.out_cursor_h - active_card_scroll_y) * active_card_scale)
+                        )
+                    );
+                    td3_vec4 clip = td3_mat4_mul_vec4(view_proj, (td3_vec4){cw.x, cw.y, cw.z, 1.0f});
+                    if (clip.w > 1e-4f) {
+                        float nx = clip.x / clip.w;
+                        float ny = clip.y / clip.w;
+                        ax = (float)split_x + (nx * 0.5f + 0.5f) * (float)right_w;
+                        ay = (ny * 0.5f + 0.5f) * (float)fb_h + 6.0f * ui_scale;
+                    }
+                }
+                if (ax + acw > (float)fb_w - 8.0f) ax = (float)fb_w - acw - 8.0f;
+                if (ax < (float)split_x + 8.0f) ax = (float)split_x + 8.0f;
+                if (ay + ach > (float)fb_h - 8.0f) ay = (float)fb_h - ach - 8.0f;
+                if (ay < hud_h + 8.0f) ay = hud_h + 8.0f;
+
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, ax - 1.0f, ay - 1.0f, ax + acw + 1.0f, ay + ach + 1.0f,
+                                   (td3_vec4){0.35f, 0.58f, 0.90f, 0.9f});
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, ax, ay, ax + acw, ay + ach,
+                                   (td3_vec4){0.08f, 0.11f, 0.17f, 0.97f});
+                size_t max_chars = (size_t)((acw - 20.0f * ui_scale) / (7.5f * ui_scale));
+                if (max_chars < 8u) max_chars = 8u;
+                for (size_t k = 0; k < wl_ac_count; ++k) {
+                    int64_t adi = wl_ac_docs[k];
+                    if (adi < 0 || (size_t)adi >= corpus->doc_count) continue;
+                    const td3_doc_entry *ad = &corpus->docs[adi];
+                    float ry = ay + 4.0f * ui_scale + (float)k * rh;
+                    if (k == wl_ac_sel) {
+                        emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u,
+                                           ax + 3.0f * ui_scale, ry, ax + acw - 3.0f * ui_scale, ry + rh,
+                                           (td3_vec4){0.18f, 0.36f, 0.64f, 0.95f});
+                    }
+                    const char *raw_t = ad->title ? ad->title : "";
+                    size_t tl = strlen(raw_t);
+                    char tbuf[192];
+                    if (tl > max_chars || tl >= sizeof(tbuf)) {
+                        size_t lim = max_chars < sizeof(tbuf) - 1u ? max_chars : sizeof(tbuf) - 1u;
+                        size_t cut = utf8_safe_trim(raw_t, lim);
+                        memcpy(tbuf, raw_t, cut);
+                        tbuf[cut] = '\0';
+                        raw_t = tbuf;
+                    }
+                    ht_count += emit_hud_text(hud_sans, &frame_arena, raw_t,
+                                              ax + 10.0f * ui_scale, ry + 17.0f * ui_scale,
+                                              (td3_vec4){0.94f, 0.97f, 1.0f, 1.0f},
+                                              hud_t_buf + ht_count, 16384u - ht_count);
+                }
+            }
 
             frame.line_verts = line_verts;
             frame.line_vert_count = lcount;
@@ -3519,6 +4708,8 @@ int main(int argc, char **argv) {
     if (editor.loaded && editor.dirty) {
         editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now_sec(), NULL);
     }
+    ext_cmd_job_destroy(&ext_job);
+    td3_arena_destroy(&panel_arena);
     reembed_job_destroy(&reembed);
     td3_arena_destroy(&edit_arena);
     td3_editor_destroy(&editor);
@@ -3549,6 +4740,7 @@ int main(int argc, char **argv) {
     td3_free(tree_rows);
     td3_file_tree_destroy(file_tree);
     td3_embed_destroy(embedder);
+    td3_config_destroy(&cfg);
     td3_corpus_destroy(corpus);
 
     if (td3_mem_live_allocs() != 0) {

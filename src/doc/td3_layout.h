@@ -21,6 +21,12 @@ typedef enum td3_box_kind {
     TD3_BOX_GLUE
 } td3_box_kind;
 
+typedef enum td3_link_kind {
+    TD3_LINK_NONE = 0,
+    TD3_LINK_WIKILINK = 1,
+    TD3_LINK_EXTERNAL = 2
+} td3_link_kind;
+
 typedef struct td3_box td3_box;
 
 struct td3_box {
@@ -40,7 +46,8 @@ struct td3_box {
     uint32_t byte_start;
     uint32_t byte_end;
     bool has_source;
-    const char *link_target; /* Wikilink target (NULL for plain/external links) */
+    const char *link_target; /* Wikilink target or external URL (NULL for non-links) */
+    td3_link_kind link_kind;
 
     /* Visual styling */
     td3_vec4 color;
@@ -107,6 +114,22 @@ typedef struct td3_live_edit_state {
     float out_cursor_h;
     bool out_has_cursor;
 } td3_live_edit_state;
+
+typedef struct td3_layout_opts {
+    const char *base_dir;
+    const char *root_dir;
+    const char *doc_title;
+    bool filename_is_h1;
+} td3_layout_opts;
+
+td3_box *td3_layout_document_with_opts(
+    const td3_doc *doc,
+    const td3_font_set *fonts,
+    float max_width,
+    const td3_layout_opts *opts,
+    td3_live_edit_state *edit,
+    td3_arena *arena
+);
 
 td3_box *td3_layout_document_ex(
     const td3_doc *doc,
@@ -230,6 +253,13 @@ bool td3_layout_hit_test(
     float x,
     float y,
     uint32_t *out_byte_offset
+);
+
+const char *td3_layout_hit_test_link_ex(
+    const td3_box *root,
+    float x,
+    float y,
+    td3_link_kind *out_kind
 );
 
 const char *td3_layout_hit_test_link(

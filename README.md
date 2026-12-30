@@ -9,7 +9,8 @@ A minimal-dependency C11 native Linux **Wayland + Vulkan** viewer, Live-Preview 
 - **Phase 2 (Done):** Read-only corpus indexer, `llama-server` embeddings client (with `--mock-embed` offline mode), binary cache in `~/.cache/td3/`, UMAP 3D cloud, hierarchical c-TF-IDF 3D region captions, starfield corridor flight, concave Focus Dome + Locked 3D reader, wikilinks & auto-links, local PNG/JPEG images, multi-script serif typography, hybrid lexical + semantic search, HiDPI folder/file tree sidebar, and 6-DoF fly camera.
 - **Phase 3 (Done):** In-3D line-level Live-Preview Markdown editor (UTF-8, undo/redo, selection, Wayland clipboard, XKB Compose + `text-input-v3` IME, click-to-cursor, atomic `Ctrl+S` save) and new note (`Ctrl+N`) / folder (`Ctrl+Shift+N`) creation with optional frontmatter template.
 - **Phase 4 (Done):** Differential (incremental) UMAP placement on startup and live background re-embedding on `Ctrl+S` save with smooth 3D glide, Focus Dome neighbor updates, and cache/sidebar/wikilink refresh.
-- **Phase 5 (Future Extensions):** Optional in-process embedding backend (`llama.cpp`/`ggml`), multi-document 3D workspaces, sidebar rename/delete.
+- **UX Step 2 (Done):** TOML config (`~/.config/td3/config.toml`) with first-run default creation and auto-created `template.md`, implicit filename-as-H1 display, configurable/zoomable font size, external link dispatch with hover preview, Command Palette (`Ctrl+Shift+P` / `F1`), `[[wikilink]]` auto-complete, Rename (with automatic AST-based rewriting of explicit title wikilinks), Move (with YAML `context:` update), Delete to XDG Trash, and Tier-1 declarative external `[[commands]]`. See [plan/ux_step_2.md](plan/ux_step_2.md).
+- **Phase 5 / UX Step 3 (Planned):** Multi-root corpus indexing & per-corpus chunk overlap, Tier-2 interactive NDJSON sidecar protocol, optional in-process embedding backend (`llama.cpp`/`ggml`), multi-document 3D workspaces.
 
 ## Dependencies
 
@@ -42,19 +43,31 @@ Single document (or built-in showcase when no file is given):
 3D semantic document cloud:
 
 ```sh
-./build/debug-asan/td3 --dir ~/Wiki [--template ~/.config/td3/template.md] [--max-docs N] [--mock-embed] [--relayout] [--host H] [--port P] [--model M]
+./build/debug-asan/td3 [--config ~/.config/td3/config.toml] --dir ~/Wiki [--template ~/.config/td3/template.md] [--max-docs N] [--mock-embed] [--relayout] [--host H] [--port P] [--model M]
 ```
+
+### Configuration (`~/.config/td3/config.toml`)
+
+On first start without an existing config file (and when `--config` is not explicitly passed), `td3` creates `~/.config/td3/config.toml` seeded with any durable CLI options (`--dir`, `--host`/`--port`, `--model`, `--template`) and shows a brief status-bar notice. Ephemeral flags (`--mock-embed`, `--max-docs`, `--relayout`) are not persisted. CLI flags always override config values.
+
+Supported sections:
+
+- `[corpus]` — `dir`, `max_chunk_chars`
+- `[embed]` — `url` (or `host`/`port`), `model`, `mock`
+- `[document]` — `template`, `filename_is_h1`, `font_size` (`12..48`), `font_serif`, `font_mono`
+- `[links]` & `[links.handlers]` — `open_external`, per-scheme overrides (e.g., `calibre = "calibre"`)
+- `[[commands]]` — Tier-1 external commands (`id`, `title`, `exec`, `output = "none" | "toast" | "panel" | "reload_doc"`) with `{{doc.path}}`, `{{doc.rel_path}}`, `{{doc.title}}`, `{{doc.uuid}}`, and `{{corpus.root}}` placeholders. Corpus-local commands can also live in `<corpus_root>/.td3/commands.toml`.
 
 ### New-Note Template
 
-When creating a new note (`Ctrl+N`), `td3` loads `~/.config/td3/template.md` (or `--template <path>`) and expands:
+When creating a new note (`Ctrl+N`), `td3` loads `~/.config/td3/template.md` (auto-created on first run if missing; without `# {{title}}` when `filename_is_h1 = true`) and expands:
 
 - `{{rel-path}}` — folder path relative to the corpus root
 - `{{timestamp}}` — local ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS+HH:MM`)
 - `{{uuid}}` — generated RFC 4122 UUID v4
 - `{{title}}` — note filename without `.md`
 
-If no template file exists, `td3` falls back to `# <title>`.
+If no template file exists, `td3` falls back to an empty body when `filename_is_h1 = true`, or `# <title>` otherwise.
 
 ## Controls
 
@@ -72,7 +85,9 @@ Camera control keys use physical keycodes (layout-independent across QWERTY/QWER
 | Middle / right drag | Pan |
 | Scroll | Zoom (or scroll document in Locked mode) |
 | `L` | Toggle 3D region captions |
-| `Esc` | Exit edit / clear search / unlock / exit Focus / pull back / quit |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset document font size |
+| `Ctrl+Shift+P` / `F1` | Open Command Palette (built-in & external `[[commands]]`) |
+| `Esc` | Exit edit / close panel or palette / clear search / unlock / exit Focus / pull back / quit |
 
 ### Focus, Reading & Search
 
@@ -84,6 +99,7 @@ Camera control keys use physical keycodes (layout-independent across QWERTY/QWER
 | Double-click | Focus and lock onto document for 3D reading |
 | `PageUp` / `PageDown` (or `W` / `S`) | Scroll locked 3D document |
 | Click `[[wikilink]]` | Jump to linked document (clicking elsewhere clears active search filter) |
+| Click external link | Open `http(s)://`, `calibre://`, etc. via `[links.handlers]` or `xdg-open` |
 | `Backspace` | Return to previous document (wikilink history) |
 | `/` | Search corpus & filter open file tree (supports Compose/IME; `Enter` for semantic search, `Esc` to clear) |
 | `Tab` | Toggle folder/file tree sidebar (cloud mode) or 2D/3D view (single-file) |
@@ -100,6 +116,10 @@ Camera control keys use physical keycodes (layout-independent across QWERTY/QWER
 | `Ctrl+A` / `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Select all / copy / cut / paste |
 | `Ctrl+N` | Create new Markdown note (from template) in active folder and open in edit mode |
 | `Ctrl+Shift+N` | Create new folder in active sidebar directory |
+| `[[` (in edit mode) | Open `[[wikilink]]` auto-complete popup (`Up`/`Down`, `Tab`/`Enter` insert, `Esc` dismiss) |
+| `F2` (or Palette) | Rename current note (auto-rewrites explicit title wikilinks in referring notes) |
+| Move (Palette) | Move current note to another folder and update YAML frontmatter `context:` |
+| `Delete` (or Palette) | Move current note to XDG Trash (with backlink count confirmation) |
 | `Esc` | Exit edit mode (keeping unsaved changes until `Ctrl+S` or doc switch) |
 
 ## License

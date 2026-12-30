@@ -100,7 +100,15 @@ bool td3_font_shape_utf8(
     float *out_advance_x
 );
 
-/* Convenience font set (body, heading, mono, script sharing one 2048x2048 atlas) */
+/* Convenience font set (body, heading, mono, script sharing one atlas) */
+bool td3_font_set_init_ex(
+    td3_font_set *set,
+    td3_font_system *sys,
+    uint32_t atlas_size,
+    uint32_t base_px,
+    const char *serif_family,
+    const char *mono_family
+);
 bool td3_font_set_init(td3_font_set *set, td3_font_system *sys, uint32_t atlas_size);
 void td3_font_set_destroy(td3_font_set *set);
 

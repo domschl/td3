@@ -927,15 +927,26 @@ static void collect_inlines(
                 flow_push(fl, arena, mb);
                 break;
             }
-            case TD3_INL_LINK:
+            case TD3_INL_LINK: {
+                size_t before = fl->count;
                 collect_inlines(fl, arena, fonts, inl->first_child, base_fid, max_width, COL_LINK, strike, base_dir, root_dir);
+                if (inl->target && inl->target[0]) {
+                    for (size_t k = before; k < fl->count; ++k) {
+                        if (fl->items[k]->kind == TD3_BOX_GLYPH_RUN) {
+                            fl->items[k]->link_target = inl->target;
+                            fl->items[k]->link_kind = TD3_LINK_EXTERNAL;
+                        }
+                    }
+                }
                 break;
+            }
             case TD3_INL_WIKILINK: {
                 size_t before = fl->count;
                 collect_text_words(fl, arena, fonts, base_fid, inl->text, inl->text_len, max_width, COL_WIKILINK, strike, inl->byte_start, inl->byte_end);
                 for (size_t k = before; k < fl->count; ++k) {
                     if (fl->items[k]->kind == TD3_BOX_GLYPH_RUN) {
                         fl->items[k]->link_target = inl->target;
+                        fl->items[k]->link_kind = TD3_LINK_WIKILINK;
                     }
                 }
                 break;
@@ -1555,17 +1566,121 @@ static void emit_gap_lines(
     }
 }
 
-td3_box *td3_layout_document_live(
+static void append_inline_plain(const td3_inline *inl, char *buf, size_t cap, size_t *io_len) {
+    for (const td3_inline *it = inl; it; it = it->next) {
+        if (it->text && it->text_len > 0) {
+            size_t avail = (cap > *io_len + 1u) ? (cap - *io_len - 1u) : 0u;
+            size_t n = it->text_len < avail ? it->text_len : avail;
+            if (n > 0) {
+                memcpy(buf + *io_len, it->text, n);
+                *io_len += n;
+            }
+        }
+        if (it->first_child) {
+            append_inline_plain(it->first_child, buf, cap, io_len);
+        }
+    }
+}
+
+static bool block_matches_title_ci(const td3_block *blk, const char *title) {
+    if (!blk || !title || !title[0]) return false;
+    if (blk->kind != TD3_BLK_HEADING || blk->heading_level != 1) return false;
+    char plain[512];
+    size_t plen = 0;
+    append_inline_plain(blk->inlines, plain, sizeof(plain), &plen);
+    while (plen > 0 && (plain[plen - 1u] == ' ' || plain[plen - 1u] == '\t')) plen--;
+    size_t s = 0;
+    while (s < plen && (plain[s] == ' ' || plain[s] == '\t')) s++;
+    const char *t = title;
+    while (*t == ' ' || *t == '\t') t++;
+    size_t tlen = strlen(t);
+    while (tlen > 0 && (t[tlen - 1u] == ' ' || t[tlen - 1u] == '\t')) tlen--;
+    if (plen - s != tlen) return false;
+    for (size_t i = 0; i < tlen; ++i) {
+        unsigned char ca = (unsigned char)plain[s + i];
+        unsigned char cb = (unsigned char)t[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static td3_box *make_synthetic_h1(
+    td3_arena *arena,
+    const td3_font_set *fonts,
+    const char *title,
+    float max_width
+) {
+    flow_list fl = {0};
+    collect_text_words(&fl, arena, fonts, TD3_FONT_HEADING, title, strlen(title),
+                       max_width, COL_HEADING, false, 0u, 0u);
+    td3_box *vb = wrap_flow(&fl, max_width, 6.0f, arena);
+    vb->has_source = false;
+    for (td3_box *line = vb->first_child; line; line = line->next) {
+        line->has_source = false;
+        for (td3_box *ch = line->first_child; ch; ch = ch->next) {
+            ch->has_source = false;
+        }
+    }
+    return vb;
+}
+
+td3_box *td3_layout_document_with_opts(
     const td3_doc *doc,
     const td3_font_set *fonts,
     float max_width,
-    const char *base_dir,
-    const char *root_dir,
+    const td3_layout_opts *opts,
     td3_live_edit_state *edit,
     td3_arena *arena
 ) {
+    const char *base_dir = opts ? opts->base_dir : NULL;
+    const char *root_dir = opts ? opts->root_dir : NULL;
+    const bool want_h1 = (opts && opts->filename_is_h1 && opts->doc_title && opts->doc_title[0] &&
+                          !block_matches_title_ci(doc->first_block, opts->doc_title));
+
     if (!edit || !edit->active) {
-        return td3_layout_document_ex(doc, fonts, max_width, base_dir, root_dir, arena);
+        td3_box *root = new_box(arena, TD3_BOX_VBOX);
+        root->has_bg = true;
+        root->bg_color = COL_CARD_BG;
+        root->bg_pad_x = 24.0f;
+        root->bg_pad_y = 22.0f;
+
+        td3_box *tail = NULL;
+        float y = 0.0f;
+
+        if (doc->frontmatter.present && (doc->frontmatter.title || doc->frontmatter.context)) {
+            const char *meta = doc->frontmatter.context ? doc->frontmatter.context : doc->frontmatter.uuid;
+            if (meta && meta[0]) {
+                td3_box *mb = make_glyph_run(arena, fonts, TD3_FONT_MONO, meta, strlen(meta), COL_MUTED,
+                                             true, doc->frontmatter.byte_start, doc->frontmatter.byte_end);
+                mb->x = 0.0f;
+                mb->y = 0.0f;
+                y += mb->height + mb->depth + 10.0f;
+                box_add_child(root, &tail, mb);
+            }
+        }
+
+        if (want_h1) {
+            td3_box *hb = make_synthetic_h1(arena, fonts, opts->doc_title, max_width);
+            hb->x = 0.0f;
+            hb->y = y;
+            y += hb->height + hb->depth + 14.0f;
+            box_add_child(root, &tail, hb);
+        }
+
+        for (const td3_block *blk = doc->first_block; blk; blk = blk->next) {
+            td3_box *b = layout_block(blk, fonts, max_width, base_dir, root_dir, arena);
+            b->x = 0.0f;
+            b->y = y;
+            y += b->height + b->depth + 14.0f;
+            box_add_child(root, &tail, b);
+        }
+
+        root->width = max_width;
+        root->height = y;
+        root->depth = 0.0f;
+        return root;
     }
 
     td3_font_metrics mono_fm = td3_font_face_metrics(fonts->faces[TD3_FONT_MONO]);
@@ -1616,6 +1731,14 @@ td3_box *td3_layout_document_live(
             }
         }
         prev_end = doc->frontmatter.byte_end;
+    }
+
+    if (want_h1) {
+        td3_box *hb = make_synthetic_h1(arena, fonts, opts->doc_title, max_width);
+        hb->x = 0.0f;
+        hb->y = y;
+        y += hb->height + hb->depth + 10.0f;
+        box_add_child(root, &tail, hb);
     }
 
     for (const td3_block *blk = doc->first_block; blk; blk = blk->next) {
@@ -1711,6 +1834,24 @@ td3_box *td3_layout_document_live(
     return root;
 }
 
+td3_box *td3_layout_document_live(
+    const td3_doc *doc,
+    const td3_font_set *fonts,
+    float max_width,
+    const char *base_dir,
+    const char *root_dir,
+    td3_live_edit_state *edit,
+    td3_arena *arena
+) {
+    td3_layout_opts opts = {
+        .base_dir = base_dir,
+        .root_dir = root_dir,
+        .doc_title = NULL,
+        .filename_is_h1 = false,
+    };
+    return td3_layout_document_with_opts(doc, fonts, max_width, &opts, edit, arena);
+}
+
 td3_box *td3_layout_document_ex(
     const td3_doc *doc,
     const td3_font_set *fonts,
@@ -1719,39 +1860,13 @@ td3_box *td3_layout_document_ex(
     const char *root_dir,
     td3_arena *arena
 ) {
-    td3_box *root = new_box(arena, TD3_BOX_VBOX);
-    root->has_bg = true;
-    root->bg_color = COL_CARD_BG;
-    root->bg_pad_x = 24.0f;
-    root->bg_pad_y = 22.0f;
-
-    td3_box *tail = NULL;
-    float y = 0.0f;
-
-    if (doc->frontmatter.present && (doc->frontmatter.title || doc->frontmatter.context)) {
-        const char *meta = doc->frontmatter.context ? doc->frontmatter.context : doc->frontmatter.uuid;
-        if (meta && meta[0]) {
-            td3_box *mb = make_glyph_run(arena, fonts, TD3_FONT_MONO, meta, strlen(meta), COL_MUTED,
-                                         true, doc->frontmatter.byte_start, doc->frontmatter.byte_end);
-            mb->x = 0.0f;
-            mb->y = 0.0f;
-            y += mb->height + mb->depth + 10.0f;
-            box_add_child(root, &tail, mb);
-        }
-    }
-
-    for (const td3_block *blk = doc->first_block; blk; blk = blk->next) {
-        td3_box *b = layout_block(blk, fonts, max_width, base_dir, root_dir, arena);
-        b->x = 0.0f;
-        b->y = y;
-        y += b->height + b->depth + 14.0f;
-        box_add_child(root, &tail, b);
-    }
-
-    root->width = max_width;
-    root->height = y;
-    root->depth = 0.0f;
-    return root;
+    td3_layout_opts opts = {
+        .base_dir = base_dir,
+        .root_dir = root_dir,
+        .doc_title = NULL,
+        .filename_is_h1 = false,
+    };
+    return td3_layout_document_with_opts(doc, fonts, max_width, &opts, NULL, arena);
 }
 
 td3_box *td3_layout_document(
@@ -2180,26 +2295,46 @@ static bool hit_test_inner(const td3_box *b, float px, float py, float tx, float
     return false;
 }
 
-static const char *hit_test_link_inner(const td3_box *b, float px, float py, float tx, float ty) {
+static const char *hit_test_link_inner(
+    const td3_box *b,
+    float px,
+    float py,
+    float tx,
+    float ty,
+    td3_link_kind *out_kind
+) {
     float x = px + b->x;
     float y = py + b->y;
     for (const td3_box *c = b->first_child; c; c = c->next) {
-        const char *hit = hit_test_link_inner(c, x, y, tx, ty);
+        const char *hit = hit_test_link_inner(c, x, y, tx, ty, out_kind);
         if (hit) return hit;
     }
     if (b->link_target && b->link_target[0]) {
         float top = y;
         float bot = y + b->height + b->depth;
         if (tx >= x - 2.0f && tx <= x + b->width + 2.0f && ty >= top - 2.0f && ty <= bot + 2.0f) {
+            if (out_kind) {
+                *out_kind = b->link_kind != TD3_LINK_NONE ? b->link_kind : TD3_LINK_WIKILINK;
+            }
             return b->link_target;
         }
     }
     return NULL;
 }
 
-const char *td3_layout_hit_test_link(const td3_box *root, float x, float y) {
+const char *td3_layout_hit_test_link_ex(
+    const td3_box *root,
+    float x,
+    float y,
+    td3_link_kind *out_kind
+) {
+    if (out_kind) *out_kind = TD3_LINK_NONE;
     if (!root) return NULL;
-    return hit_test_link_inner(root, 0.0f, 0.0f, x, y);
+    return hit_test_link_inner(root, 0.0f, 0.0f, x, y, out_kind);
+}
+
+const char *td3_layout_hit_test_link(const td3_box *root, float x, float y) {
+    return td3_layout_hit_test_link_ex(root, x, y, NULL);
 }
 
 bool td3_layout_hit_test(const td3_box *root, float x, float y, uint32_t *out_byte_offset) {

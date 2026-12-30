@@ -679,24 +679,54 @@ bool td3_font_shape_utf8(
     return true;
 }
 
-bool td3_font_set_init(td3_font_set *set, td3_font_system *sys, uint32_t atlas_size) {
+bool td3_font_set_init_ex(
+    td3_font_set *set,
+    td3_font_system *sys,
+    uint32_t atlas_size,
+    uint32_t base_px,
+    const char *serif_family,
+    const char *mono_family
+) {
     memset(set, 0, sizeof(*set));
     set->atlas = td3_font_atlas_create(atlas_size ? atlas_size : 4096u);
     if (!set->atlas) {
         return false;
     }
 
+    if (base_px == 0) base_px = 22u;
+    if (base_px < 12u) base_px = 12u;
+    if (base_px > 48u) base_px = 48u;
+
+    const char *serif = (serif_family && serif_family[0]) ? serif_family : "serif";
+    const char *mono = (mono_family && mono_family[0]) ? mono_family : "monospace";
+
+    char pat_serif[160], pat_serif_b[160], pat_serif_i[160], pat_mono[160];
+    snprintf(pat_serif, sizeof(pat_serif), "%s", serif);
+    snprintf(pat_serif_b, sizeof(pat_serif_b), "%s:bold", serif);
+    snprintf(pat_serif_i, sizeof(pat_serif_i), "%s:italic", serif);
+    snprintf(pat_mono, sizeof(pat_mono), "%s", mono);
+
     const char *patterns[TD3_FONT_COUNT] = {
-        "serif",
-        "serif:bold",
-        "serif:italic",
-        "serif:bold",
-        "monospace",
+        pat_serif,
+        pat_serif_b,
+        pat_serif_i,
+        pat_serif_b,
+        pat_mono,
         "sans-serif",
-        "serif",
-        "serif:italic"
+        pat_serif,
+        pat_serif_i
     };
-    const uint32_t sizes[TD3_FONT_COUNT] = {22u, 22u, 22u, 32u, 20u, 15u, 15u, 15u};
+    const uint32_t h_px = (uint32_t)((float)base_px * 1.45f + 0.5f);
+    const uint32_t m_px = (uint32_t)((float)base_px * 0.91f + 0.5f);
+    const uint32_t s_px = (uint32_t)((float)base_px * 0.68f + 0.5f);
+    const uint32_t sizes[TD3_FONT_COUNT] = {
+        base_px, base_px, base_px,
+        h_px > 12u ? h_px : 12u,
+        m_px > 10u ? m_px : 10u,
+        s_px > 9u ? s_px : 9u,
+        s_px > 9u ? s_px : 9u,
+        s_px > 9u ? s_px : 9u
+    };
 
     for (uint32_t i = 0; i < TD3_FONT_COUNT; ++i) {
         char path[512];
@@ -714,6 +744,10 @@ bool td3_font_set_init(td3_font_set *set, td3_font_system *sys, uint32_t atlas_s
         }
     }
     return true;
+}
+
+bool td3_font_set_init(td3_font_set *set, td3_font_system *sys, uint32_t atlas_size) {
+    return td3_font_set_init_ex(set, sys, atlas_size, 22u, "serif", "monospace");
 }
 
 void td3_font_set_destroy(td3_font_set *set) {

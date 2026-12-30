@@ -74,6 +74,18 @@ int main(void) {
     td3_font_face_atlas_clear_dirty(face);
     TD3_ASSERT(!td3_font_face_atlas_dirty(face));
 
+    /* M2: td3_font_set_init_ex scales font metrics proportionally with base_px */
+    td3_font_set fs_small, fs_large;
+    TD3_ASSERT(td3_font_set_init_ex(&fs_small, sys, 1024u, 16u, "serif", "monospace"));
+    TD3_ASSERT(td3_font_set_init_ex(&fs_large, sys, 1024u, 32u, "serif", "monospace"));
+    td3_font_metrics ms = td3_font_face_metrics(fs_small.faces[TD3_FONT_BODY]);
+    td3_font_metrics ml = td3_font_face_metrics(fs_large.faces[TD3_FONT_BODY]);
+    TD3_ASSERT(ml.line_height > ms.line_height * 1.5f);
+    td3_font_metrics msh = td3_font_face_metrics(fs_small.faces[TD3_FONT_HEADING]);
+    TD3_ASSERT(msh.line_height > ms.line_height * 1.2f);
+    td3_font_set_destroy(&fs_small);
+    td3_font_set_destroy(&fs_large);
+
     td3_arena_destroy(&arena);
     td3_font_face_destroy(face);
     td3_font_system_destroy(sys);
