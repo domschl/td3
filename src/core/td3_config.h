@@ -57,6 +57,7 @@ typedef struct td3_config {
     /* [document] */
     char template_path[1024];
     bool filename_is_h1;
+    bool auto_save;
     uint32_t font_size;
     char font_serif[128];
     char font_mono[128];

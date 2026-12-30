@@ -90,6 +90,7 @@ void td3_config_init_defaults(td3_config *cfg) {
     }
     cfg->filename_is_h1 = true;
     cfg->font_size = 22u;
+    cfg->auto_save = true;
     copy_str(cfg->font_serif, sizeof(cfg->font_serif), "serif");
     copy_str(cfg->font_mono, sizeof(cfg->font_mono), "monospace");
     cfg->code_header = true;
@@ -513,6 +514,8 @@ bool td3_config_load_str(td3_config *cfg, const char *toml, size_t len) {
                 copy_str(cfg->font_mono, sizeof(cfg->font_mono), sbuf);
             } else if (strcmp(kbuf, "code_header") == 0 && parse_toml_bool(val, vlen, &bval)) {
                 cfg->code_header = bval;
+            } else if (strcmp(kbuf, "auto_save") == 0 && parse_toml_bool(val, vlen, &bval)) {
+                cfg->auto_save = bval;
             } else if (strcmp(kbuf, "code_visibility") == 0 && parse_any_string(val, vlen, sbuf, sizeof(sbuf))) {
                 if (str_eq_ci(sbuf, "hide_autorun")) copy_str(cfg->code_visibility, sizeof(cfg->code_visibility), "hide_autorun");
                 else if (str_eq_ci(sbuf, "results_only")) copy_str(cfg->code_visibility, sizeof(cfg->code_visibility), "results_only");
@@ -792,6 +795,7 @@ static bool write_config_toml_internal(const td3_config *cfg, bool overwrite) {
     write_toml_escaped_str(f, cfg->font_mono[0] ? cfg->font_mono : "monospace");
     fputc('\n', f);
     fprintf(f, "code_header = %s\n", cfg->code_header ? "true" : "false");
+    fprintf(f, "auto_save = %s\n", cfg->auto_save ? "true" : "false");
     fputs("code_visibility = ", f);
     write_toml_escaped_str(f, cfg->code_visibility[0] ? cfg->code_visibility : "all");
     fputs("   # \"all\" | \"hide_autorun\" | \"results_only\"\n\n", f);

@@ -201,6 +201,7 @@ int main(void) {
         "\n"
         "[document]\n"
         "code_header = false\n"
+        "auto_save = false\n"
         "code_visibility = \"hide_autorun\"\n"
         "\n"
         "[exec.runners]\n"
@@ -225,6 +226,7 @@ int main(void) {
     TD3_ASSERT(strcmp(s3.exec_auto_run, "on_open") == 0);
     TD3_ASSERT(strcmp(s3.exec_result_mode, "volatile") == 0);
     TD3_ASSERT(s3.code_header == false);
+    TD3_ASSERT(s3.auto_save == false);
     TD3_ASSERT(strcmp(s3.code_visibility, "hide_autorun") == 0);
     TD3_ASSERT_EQ(s3.exec_timeout_sec, 30u);
     const td3_exec_runner *pyr = td3_config_find_exec_runner(&s3, "py");

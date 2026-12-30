@@ -1583,8 +1583,17 @@ static void resolve_target_folder(
     }
 }
 
+static volatile sig_atomic_t g_quit_requested = 0;
+
+static void handle_term_sig(int sig) {
+    (void)sig;
+    g_quit_requested = 1;
+}
+
 int main(int argc, char **argv) {
     (void)signal(SIGPIPE, SIG_IGN);
+    (void)signal(SIGINT, handle_term_sig);
+    (void)signal(SIGTERM, handle_term_sig);
     app_opts opts;
     if (!parse_args(argc, argv, &opts)) {
         return 1;
@@ -1974,8 +1983,17 @@ int main(int argc, char **argv) {
         PROMPT_DELETE_CONFIRM = 5,
         PROMPT_ADD_CORPUS = 6,
         PROMPT_TOGGLE_CORPUS = 7,
-        PROMPT_REMOVE_CORPUS = 8
+        PROMPT_REMOVE_CORPUS = 8,
+        PROMPT_UNSAVED_CONFIRM = 9
     };
+    enum {
+        UNSAVED_ACT_NONE = 0,
+        UNSAVED_ACT_QUIT = 1,
+        UNSAVED_ACT_SWITCH_DOC = 2,
+        UNSAVED_ACT_NEW_NOTE = 3
+    };
+    int unsaved_pending_act = UNSAVED_ACT_NONE;
+    int64_t unsaved_target_doc = -1;
     int prompt_mode = PROMPT_NONE;
     int64_t prompt_doc_idx = -1;
     char prompt_buf[256] = {0};
@@ -2051,7 +2069,7 @@ int main(int argc, char **argv) {
     int fps_frames = 0;
     double fps_val = 0.0;
 
-    while (td3_wl_poll_events(wl)) {
+    while (!g_quit_requested && td3_wl_poll_events(wl)) {
         frame_num++;
         double now = now_sec();
         float dt = (float)(now - last_t);
@@ -2150,18 +2168,29 @@ int main(int argc, char **argv) {
                     corpus->nodes[ni].cluster_id = target_cls;
                     (void)td3_cache_save(cache_path, corpus);
                     float move_d = td3_vec3_len(td3_vec3_sub(target_pos, old_pos));
-                    if (move_d > 0.05f) {
+                    bool moved = (move_d > 0.05f);
+                    if (moved) {
                         corpus->nodes[ni].pos3d = old_pos;
                         glide_active = true;
                         glide_node = ni;
                         glide_from = old_pos;
                         glide_to = target_pos;
                         glide_t = 0.0f;
-                        snprintf(hud_notice, sizeof(hud_notice), "Re-embedded & moved in cloud!");
-                    } else {
-                        snprintf(hud_notice, sizeof(hud_notice), "Re-embedded!");
                     }
-                    hud_notice_until = now + 2.5;
+                    bool err_active = (now < hud_notice_until && hud_notice_lvl == HUD_TOAST_ERR);
+                    if (!err_active) {
+                        if (now < hud_notice_until &&
+                            strncmp(hud_notice, "Saved ", 6) == 0 &&
+                            !strstr(hud_notice, "re-embedded")) {
+                            char prev_msg[sizeof(hud_notice)];
+                            snprintf(prev_msg, sizeof(prev_msg), "%s", hud_notice);
+                            snprintf(hud_notice, sizeof(hud_notice), "%.96s · re-embedded", prev_msg);
+                        } else {
+                            snprintf(hud_notice, sizeof(hud_notice), "Re-embedded");
+                        }
+                        hud_notice_lvl = HUD_TOAST_OK;
+                        hud_notice_until = now + 2.0;
+                    }
                 }
                 reembed_job_finish(&reembed);
             }
@@ -2794,6 +2823,77 @@ int main(int argc, char **argv) {
                 palette_match_count = td3_cmd_registry_filter(&cmd_reg, palette_buf, aw, palette_matches, 32u);
                 palette_sel = 0;
             }
+        } else if (prompt_mode == PROMPT_UNSAVED_CONFIRM) {
+            int decision = 0; /* 0 = wait, 1 = save, 2 = discard, 3 = cancel */
+            if (in.key_escape) {
+                decision = 3;
+            } else {
+                for (size_t k = 0; k < in.text_len; ++k) {
+                    char ch = in.text_buf[k];
+                    if (ch == 's' || ch == 'S') { decision = 1; break; }
+                    if (ch == 'd' || ch == 'D') { decision = 2; break; }
+                }
+            }
+            if (decision == 3) {
+                prompt_mode = PROMPT_NONE;
+                unsaved_pending_act = UNSAVED_ACT_NONE;
+                unsaved_target_doc = -1;
+            } else if (decision == 1 || decision == 2) {
+                bool proceed = true;
+                if (decision == 1) {
+                    if (editor_save_and_invalidate_toast(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until,
+                                                         hud_notice, sizeof(hud_notice), &hud_notice_lvl, &hud_notice_until)) {
+                        editor_post_save_live_update(&editor, corpus, embedder, &reembed,
+                                                     &file_tree, &tree_rows, &tree_cursor_node);
+                    } else {
+                        proceed = false;
+                    }
+                } else {
+                    int64_t old_di = editor.doc_idx;
+                    editor.dirty = false;
+                    editor.loaded = false;
+                    edit_mode = false;
+                    if (old_di >= 0) cloud_doc_cache_invalidate(doc_cache, TD3_CLOUD_DOC_SLOTS, old_di);
+                    snprintf(hud_notice, sizeof(hud_notice), "Discarded unsaved edits");
+                    hud_notice_lvl = HUD_TOAST_INFO;
+                    hud_notice_until = now + 2.0;
+                }
+                int act = unsaved_pending_act;
+                int64_t tdoc = unsaved_target_doc;
+                prompt_mode = PROMPT_NONE;
+                unsaved_pending_act = UNSAVED_ACT_NONE;
+                unsaved_target_doc = -1;
+                if (proceed) {
+                    if (act == UNSAVED_ACT_QUIT) {
+                        g_quit_requested = 1;
+                    } else if (act == UNSAVED_ACT_NEW_NOTE && corpus) {
+                        resolve_target_folder(corpus, file_tree, tree_cursor_node, selected_node,
+                                              last_created_dir, prompt_dir, sizeof(prompt_dir));
+                        prompt_buf[0] = '\0';
+                        prompt_len = 0;
+                        prompt_mode = PROMPT_NEW_NOTE;
+                    } else if (act == UNSAVED_ACT_SWITCH_DOC && corpus && tdoc >= 0 && (size_t)tdoc < corpus->doc_count) {
+                        edit_mode = false;
+                        size_t tnode = corpus->docs[tdoc].first_chunk;
+                        if (focus_center_node >= 0 && nav_hist_count < 64u) {
+                            nav_history[nav_hist_count++] = (size_t)focus_center_node;
+                        }
+                        bool was_focus = focus_mode;
+                        selected_node = (int64_t)tnode;
+                        focus_center_node = (int64_t)tnode;
+                        card_scroll_y = 0.0f;
+                        focus_mode = true;
+                        td3_vec3 tp = corpus->nodes[tnode].pos3d;
+                        if (!was_focus) {
+                            capture_focus_frame(&fly_cam, tp, &focus_fwd, &focus_right, &focus_up);
+                        }
+                        auto_look_at = tp;
+                        float vdist = locked_mode ? 2.65f : 3.5f;
+                        auto_goal_pos = td3_vec3_sub(tp, td3_vec3_scale(focus_fwd, vdist));
+                        autopilot = true;
+                    }
+                }
+            }
         } else if (prompt_mode != PROMPT_NONE) {
             if (in.key_escape) {
                 prompt_mode = PROMPT_NONE;
@@ -3422,7 +3522,13 @@ int main(int argc, char **argv) {
                     auto_goal_pos = td3_vec3_sub(fly_cam.pos, td3_vec3_scale(fwd_cur, 10.0f));
                     autopilot = true;
                 } else {
-                    break;
+                    if (!cfg.auto_save && editor.loaded && editor.dirty) {
+                        prompt_mode = PROMPT_UNSAVED_CONFIRM;
+                        unsaved_pending_act = UNSAVED_ACT_QUIT;
+                        unsaved_target_doc = -1;
+                    } else {
+                        break;
+                    }
                 }
             }
             if (in.key_space && corpus) {
@@ -3499,11 +3605,21 @@ int main(int argc, char **argv) {
             if (in.key_i && ((corpus && locked_mode && focus_center_node >= 0 && (size_t)focus_center_node < corpus->node_count) ||
                              (!corpus && opts.file_path))) {
                 int64_t di = corpus ? (int64_t)corpus->nodes[focus_center_node].doc_idx : 0;
-                editor_ensure_doc_loaded(&editor, corpus, di, opts.file_path, single_buf,
-                                         doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
-                if (editor.loaded) {
-                    edit_mode = true;
-                    edit_scroll_to_cursor = true;
+                if (corpus && !cfg.auto_save && editor.loaded && editor.dirty && editor.doc_idx != di) {
+                    prompt_mode = PROMPT_UNSAVED_CONFIRM;
+                    unsaved_pending_act = UNSAVED_ACT_SWITCH_DOC;
+                    unsaved_target_doc = di;
+                } else {
+                    if (corpus && cfg.auto_save && editor.loaded && editor.dirty && editor.doc_idx != di) {
+                        (void)editor_save_and_invalidate_toast(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until,
+                                                               hud_notice, sizeof(hud_notice), &hud_notice_lvl, &hud_notice_until);
+                    }
+                    editor_ensure_doc_loaded(&editor, corpus, di, opts.file_path, single_buf,
+                                             doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
+                    if (editor.loaded) {
+                        edit_mode = true;
+                        edit_scroll_to_cursor = true;
+                    }
                 }
             }
             if (in.key_ctrl_s && editor.loaded && editor.dirty) {
@@ -3514,11 +3630,17 @@ int main(int argc, char **argv) {
                 }
             }
             if (in.key_ctrl_n && corpus) {
-                resolve_target_folder(corpus, file_tree, tree_cursor_node, selected_node,
-                                      last_created_dir, prompt_dir, sizeof(prompt_dir));
-                prompt_buf[0] = '\0';
-                prompt_len = 0;
-                prompt_mode = PROMPT_NEW_NOTE;
+                if (!cfg.auto_save && editor.loaded && editor.dirty) {
+                    prompt_mode = PROMPT_UNSAVED_CONFIRM;
+                    unsaved_pending_act = UNSAVED_ACT_NEW_NOTE;
+                    unsaved_target_doc = -1;
+                } else {
+                    resolve_target_folder(corpus, file_tree, tree_cursor_node, selected_node,
+                                          last_created_dir, prompt_dir, sizeof(prompt_dir));
+                    prompt_buf[0] = '\0';
+                    prompt_len = 0;
+                    prompt_mode = PROMPT_NEW_NOTE;
+                }
             } else if (in.key_ctrl_shift_n && corpus) {
                 resolve_target_folder(corpus, file_tree, tree_cursor_node, selected_node,
                                       last_created_dir, prompt_dir, sizeof(prompt_dir));
@@ -4049,7 +4171,15 @@ int main(int argc, char **argv) {
                                 int64_t tdoc = td3_corpus_resolve_wikilink(corpus, target);
                                 if (tdoc >= 0 && (size_t)tdoc < corpus->doc_count) {
                                     if (editor.loaded && editor.dirty && editor.doc_idx != tdoc) {
-                                        editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until);
+                                        if (!cfg.auto_save) {
+                                            prompt_mode = PROMPT_UNSAVED_CONFIRM;
+                                            unsaved_pending_act = UNSAVED_ACT_SWITCH_DOC;
+                                            unsaved_target_doc = tdoc;
+                                            consumed_link = true;
+                                            break;
+                                        }
+                                        (void)editor_save_and_invalidate_toast(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now, &save_flash_until,
+                                                                               hud_notice, sizeof(hud_notice), &hud_notice_lvl, &hud_notice_until);
                                     }
                                     edit_mode = false;
                                     size_t tnode = corpus->docs[tdoc].first_chunk;
@@ -5131,6 +5261,10 @@ int main(int argc, char **argv) {
             } else if (prompt_mode == PROMPT_TOGGLE_CORPUS) {
                 snprintf(status, sizeof(status),
                          "Toggle corpus name: %.200s_   (Enter: Toggle | Esc: Cancel)", prompt_buf);
+            } else if (prompt_mode == PROMPT_UNSAVED_CONFIRM) {
+                snprintf(status, sizeof(status),
+                         "Unsaved changes in '%.96s'  |  S: Save  |  D: Discard  |  Esc: Cancel",
+                         path_basename_const(editor.path));
             } else if (prompt_mode == PROMPT_REMOVE_CORPUS) {
                 snprintf(status, sizeof(status),
                          "Remove corpus name: %.200s_   (Enter: Remove | Esc: Cancel)", prompt_buf);
@@ -5456,6 +5590,31 @@ int main(int argc, char **argv) {
             }
 
             /* Floating severity-styled toast pill */
+            if (prompt_mode == PROMPT_UNSAVED_CONFIRM) {
+                float mw = 520.0f * ui_scale;
+                if (mw > (float)fb_w - 40.0f) mw = (float)fb_w - 40.0f;
+                float mh = 128.0f * ui_scale;
+                float mx = roundf(((float)fb_w - mw) * 0.5f);
+                float my = roundf(((float)fb_h - mh) * 0.5f);
+                td3_vec4 amber = {0.92f, 0.72f, 0.28f, 0.96f};
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, mx - 2.0f, my - 2.0f, mx + mw + 2.0f, my + mh + 2.0f, amber);
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, mx, my, mx + mw, my + mh, (td3_vec4){0.08f, 0.10f, 0.14f, 0.97f});
+                emit_solid_quad_2d(hud_r_buf, &hr_count, 2048u, mx, my, mx + mw, my + 34.0f * ui_scale, (td3_vec4){0.18f, 0.15f, 0.08f, 1.0f});
+                ht_count += emit_hud_text(hud_sans, &frame_arena, "Unsaved Changes",
+                                          mx + 16.0f * ui_scale, my + 23.0f * ui_scale,
+                                          (td3_vec4){1.0f, 0.91f, 0.65f, 1.0f},
+                                          hud_t_buf + ht_count, 16384u - ht_count);
+                char mline[160];
+                snprintf(mline, sizeof(mline), "Save edits to '%.96s' before continuing?", path_basename_const(editor.path));
+                ht_count += emit_hud_text(hud_sans, &frame_arena, mline,
+                                          mx + 16.0f * ui_scale, my + 66.0f * ui_scale,
+                                          (td3_vec4){0.93f, 0.96f, 1.0f, 1.0f},
+                                          hud_t_buf + ht_count, 16384u - ht_count);
+                ht_count += emit_hud_text(hud_mono, &frame_arena, "[S] Save    |    [D] Discard    |    [Esc] Cancel",
+                                          mx + 16.0f * ui_scale, my + 104.0f * ui_scale,
+                                          (td3_vec4){0.78f, 0.86f, 0.96f, 0.95f},
+                                          hud_t_buf + ht_count, 16384u - ht_count);
+            }
             if (now < hud_notice_until && hud_notice[0]) {
                 double rem = hud_notice_until - now;
                 float alpha = (rem < 0.25) ? (float)(rem / 0.25) : 1.0f;
@@ -5582,7 +5741,11 @@ int main(int argc, char **argv) {
     }
 
     if (editor.loaded && editor.dirty) {
-        editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now_sec(), NULL);
+        if (cfg.auto_save) {
+            editor_save_and_invalidate(&editor, doc_cache, TD3_CLOUD_DOC_SLOTS, now_sec(), NULL);
+        } else {
+            td3_log_warn("editor", "exiting with unsaved changes in '%s' (auto_save=false)", editor.path);
+        }
     }
     volatile_res_destroy(vol_results);
     code_exec_job_destroy(&exec_job);

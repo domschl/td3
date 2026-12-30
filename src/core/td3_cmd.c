@@ -383,6 +383,7 @@ char *td3_generate_settings_markdown(
     sb_appendf(&sb, "| `[document]` | `font_serif` | `%s` |\n", cfg->font_serif);
     sb_appendf(&sb, "| `[document]` | `font_mono` | `%s` |\n", cfg->font_mono);
     sb_appendf(&sb, "| `[document]` | `code_header` | `%s` |\n", cfg->code_header ? "true" : "false");
+    sb_appendf(&sb, "| `[document]` | `auto_save` | `%s` |\n", cfg->auto_save ? "true" : "false");
     sb_appendf(&sb, "| `[document]` | `code_visibility` | `%s` |\n", cfg->code_visibility);
     sb_appendf(&sb, "| `[links]` | `open_external` | `%s` |\n", cfg->open_external_links ? "true" : "false");
     sb_appendf(&sb, "| `[exec]` | `enabled` | `%s` |\n", cfg->exec_enabled ? "true" : "false");

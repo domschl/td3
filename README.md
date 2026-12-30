@@ -57,7 +57,7 @@ Supported sections:
 - `[corpus]` — `dir`, `max_chunk_chars`
 - `[[corpora]]` — optional multi-root corpora (`name`, `dir`, `enabled`, `max_chunk_chars`, `chunk_overlap`, `allow_auto_run`); overrides `[corpus]` when configured
 - `[embed]` — `url` (or `host`/`port`), `model`, `mock`
-- `[document]` — `template`, `filename_is_h1`, `font_size` (`12..48`), `font_serif`, `font_mono`, `code_header`, `code_visibility` (`"all" | "hide_autorun" | "results_only"`)
+- `[document]` — `template`, `filename_is_h1`, `auto_save` (`true` by default; `false` prompts Save/Discard/Cancel), `font_size` (`12..48`), `font_serif`, `font_mono`, `code_header`, `code_visibility` (`"all" | "hide_autorun" | "results_only"`)
 - `[exec]` & `[exec.runners]` — `enabled`, `auto_run` (`"never" | "on_open"`), `result_mode` (`"save" | "volatile"`), `timeout_sec`, `max_output_bytes`, and built-in runners (`python`, `bash`, `maxima`). Code-fence flags: `:run`, `:autorun`, `:save`, `:volatile`, `:hide`, `:show`, `:format=text|markdown|table`
 - `[links]` & `[links.handlers]` — `open_external`, per-scheme overrides (e.g., `calibre = "calibre"`)
 - `[[commands]]` — Tier-1 external commands (`id`, `title`, `exec`, `output = "none" | "toast" | "panel" | "reload_doc"`) with `{{doc.path}}`, `{{doc.rel_path}}`, `{{doc.title}}`, `{{doc.uuid}}`, and `{{corpus.root}}` placeholders. Corpus-local commands can also live in `<corpus_root>/.td3/commands.toml`.
