@@ -24,8 +24,15 @@ typedef enum td3_box_kind {
 typedef enum td3_link_kind {
     TD3_LINK_NONE = 0,
     TD3_LINK_WIKILINK = 1,
-    TD3_LINK_EXTERNAL = 2
+    TD3_LINK_EXTERNAL = 2,
+    TD3_LINK_RUN_BLOCK = 3
 } td3_link_kind;
+
+typedef enum td3_code_vis {
+    TD3_CODE_VIS_ALL = 0,
+    TD3_CODE_VIS_HIDE_AUTORUN = 1,
+    TD3_CODE_VIS_RESULTS_ONLY = 2
+} td3_code_vis;
 
 typedef struct td3_box td3_box;
 
@@ -120,6 +127,8 @@ typedef struct td3_layout_opts {
     const char *root_dir;
     const char *doc_title;
     bool filename_is_h1;
+    bool code_header;
+    td3_code_vis code_visibility;
 } td3_layout_opts;
 
 td3_box *td3_layout_document_with_opts(

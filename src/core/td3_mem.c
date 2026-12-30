@@ -57,6 +57,34 @@ void *td3_calloc(size_t count, size_t elem_size) {
     return ptr;
 }
 
+void *td3_try_alloc(size_t size) {
+    if (size > SIZE_MAX - sizeof(td3_alloc_header)) {
+        return NULL;
+    }
+    size_t total = sizeof(td3_alloc_header) + size;
+    td3_alloc_header *hdr = (td3_alloc_header *)malloc(total);
+    if (!hdr) {
+        return NULL;
+    }
+    hdr->magic = TD3_MEM_MAGIC;
+    hdr->size = size;
+    atomic_fetch_add_explicit(&g_live_allocs, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_live_bytes, size, memory_order_relaxed);
+    return (void *)(hdr + 1);
+}
+
+void *td3_try_calloc(size_t count, size_t elem_size) {
+    if (elem_size != 0 && count > SIZE_MAX / elem_size) {
+        return NULL;
+    }
+    size_t size = count * elem_size;
+    void *ptr = td3_try_alloc(size);
+    if (ptr && size > 0) {
+        memset(ptr, 0, size);
+    }
+    return ptr;
+}
+
 void *td3_realloc(void *ptr, size_t new_size) {
     if (!ptr) {
         return td3_alloc(new_size);

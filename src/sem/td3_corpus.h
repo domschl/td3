@@ -9,6 +9,17 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define TD3_MAX_CORPUS_ROOTS 16u
+
+typedef struct td3_corpus_root {
+    char name[64];
+    char root_dir[1024];
+    size_t max_chunk_chars;
+    size_t chunk_overlap;
+    bool enabled;
+    bool allow_auto_run;
+} td3_corpus_root;
+
 typedef struct td3_doc_entry {
     char *path;
     char *rel_path;
@@ -21,6 +32,7 @@ typedef struct td3_doc_entry {
     int64_t mtime;
     size_t first_chunk;
     size_t chunk_count;
+    uint16_t corpus_id;
     bool deleted;
     int64_t *backlinks;
     size_t backlink_count;
@@ -47,6 +59,8 @@ typedef struct td3_idx_slot {
 
 typedef struct td3_corpus {
     char *root_dir;
+    td3_corpus_root roots[TD3_MAX_CORPUS_ROOTS];
+    size_t root_count;
     td3_arena arena;
 
     td3_doc_entry *docs;
@@ -69,8 +83,11 @@ typedef struct td3_corpus {
 uint64_t td3_fnv1a_64(const void *data, size_t len);
 uint64_t td3_fnv1a_64_lower(const char *s, size_t len);
 
-/* Strictly read-only scan of root_dir for .md files */
+/* Strictly read-only scan of root_dir (single root) or multiple roots for .md files */
 td3_corpus *td3_corpus_scan(const char *root_dir, size_t max_docs, size_t max_chunk_chars);
+td3_corpus *td3_corpus_scan_multi(const td3_corpus_root *roots, size_t root_count, size_t max_docs);
+const char *td3_corpus_doc_root(const td3_corpus *corpus, int64_t doc_idx);
+bool td3_corpus_doc_allow_autorun(const td3_corpus *corpus, int64_t doc_idx);
 void td3_corpus_destroy(td3_corpus *corpus);
 
 bool td3_corpus_alloc_embeddings(td3_corpus *corpus, uint32_t embed_dim);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(td3 LANGUAGES C)
+project(td3 VERSION 0.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -62,17 +62,56 @@ set(TD3_WARNINGS
     -Wpedantic
     -Wshadow
     -Wconversion
+    -Wstrict-prototypes
+    -Werror=return-type
     -Wno-unused-parameter
+    $<$<CONFIG:Release>:-D_FORTIFY_SOURCE=2;-fstack-protector-strong>
+)
+
+# Auto-incremented build version header (generated in build dir)
+set(TD3_VER_HDR "${WL_GEN_DIR}/td3_version_gen.h")
+set(TD3_BUILD_COUNT_FILE "${CMAKE_BINARY_DIR}/.td3_build_number")
+set(TD3_VER_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
+if(TD3_VER_BUILD_TYPE STREQUAL "")
+    set(TD3_VER_BUILD_TYPE "Release")
+endif()
+if(NOT EXISTS "${TD3_VER_HDR}")
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}"
+            -DVER_STR=${PROJECT_VERSION}
+            -DBUILD_TYPE=${TD3_VER_BUILD_TYPE}
+            -DOUT_HEADER=${TD3_VER_HDR}
+            -DCOUNT_FILE=${TD3_BUILD_COUNT_FILE}
+            -DSRC_DIR=${CMAKE_SOURCE_DIR}
+            -P "${CMAKE_SOURCE_DIR}/cmake/gen_version.cmake"
+    )
+endif()
+add_custom_target(td3_gen_version ALL
+    COMMAND "${CMAKE_COMMAND}"
+        -DVER_STR=${PROJECT_VERSION}
+        -DBUILD_TYPE=${TD3_VER_BUILD_TYPE}
+        -DOUT_HEADER=${TD3_VER_HDR}
+        -DCOUNT_FILE=${TD3_BUILD_COUNT_FILE}
+        -DSRC_DIR=${CMAKE_SOURCE_DIR}
+        -P "${CMAKE_SOURCE_DIR}/cmake/gen_version.cmake"
+    BYPRODUCTS "${TD3_VER_HDR}"
+    COMMENT "Updating td3 build number"
 )
 
 # Headless core library (zero GUI/Vulkan dependencies)
 add_library(td3_core STATIC
+    src/core/td3_log.c
     src/core/td3_mem.c
     src/core/td3_math.c
     src/core/td3_config.c
     src/core/td3_cmd.c
+    src/core/td3_version.c
 )
-target_include_directories(td3_core PUBLIC "${CMAKE_SOURCE_DIR}/src")
+add_dependencies(td3_core td3_gen_version)
+target_include_directories(td3_core
+    PUBLIC "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE "${WL_GEN_DIR}"
+)
 target_compile_definitions(td3_core PUBLIC _POSIX_C_SOURCE=200809L)
 target_compile_options(td3_core PRIVATE ${TD3_WARNINGS})
 target_link_libraries(td3_core PUBLIC m)
@@ -95,6 +134,8 @@ add_library(td3_doc STATIC
     src/doc/td3_math_parse.c
     src/doc/td3_parse.c
     src/doc/td3_image.c
+    src/doc/td3_highlight.c
+    src/doc/td3_exec.c
     src/doc/td3_layout.c
     src/doc/td3_editor.c
 )
@@ -203,6 +244,18 @@ target_include_directories(test_parse PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE
 target_compile_options(test_parse PRIVATE ${TD3_WARNINGS})
 target_link_libraries(test_parse PRIVATE td3_doc)
 add_test(NAME test_parse COMMAND test_parse)
+
+add_executable(test_highlight tests/test_highlight.c)
+target_include_directories(test_highlight PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(test_highlight PRIVATE ${TD3_WARNINGS})
+target_link_libraries(test_highlight PRIVATE td3_doc)
+add_test(NAME test_highlight COMMAND test_highlight)
+
+add_executable(test_exec tests/test_exec.c)
+target_include_directories(test_exec PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")
+target_compile_options(test_exec PRIVATE ${TD3_WARNINGS})
+target_link_libraries(test_exec PRIVATE td3_doc)
+add_test(NAME test_exec COMMAND test_exec)
 
 add_executable(test_layout tests/test_layout.c)
 target_include_directories(test_layout PRIVATE "${CMAKE_SOURCE_DIR}/src" "${CMAKE_SOURCE_DIR}/tests")

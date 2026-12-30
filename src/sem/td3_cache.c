@@ -1,15 +1,20 @@
 #include "sem/td3_cache.h"
 
+#include "core/td3_log.h"
 #include "core/td3_mem.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
-#define TD3_CACHE_MAGIC   0x43334454u /* "TD3C" */
-#define TD3_CACHE_VERSION 1u
+#define TD3_CACHE_MAGIC     0x43334454u /* "TD3C" */
+#define TD3_CACHE_VERSION   1u
+#define TD3_CACHE_MAX_NODES 2000000u
+#define TD3_CACHE_MAX_DIM   16384u
 
 typedef struct cache_header {
     uint32_t magic;
@@ -69,6 +74,31 @@ bool td3_cache_path_for_dir(const char *root_dir, char *out_path, size_t out_cap
     return n > 0 && (size_t)n < out_cap;
 }
 
+bool td3_cache_path_for_corpus(const td3_corpus *corpus, char *out_path, size_t out_cap) {
+    if (!corpus || !out_path || out_cap == 0) return false;
+    if (corpus->root_count <= 1u &&
+        (corpus->root_count == 0u || corpus->roots[0].chunk_overlap == 0u)) {
+        return td3_cache_path_for_dir(corpus->root_dir, out_path, out_cap);
+    }
+    char key[4096];
+    size_t w = 0;
+    for (size_t i = 0; i < corpus->root_count && w + 64u < sizeof(key); ++i) {
+        int n = snprintf(key + w, sizeof(key) - w, "%s|%zu|%zu\n",
+                         corpus->roots[i].root_dir,
+                         corpus->roots[i].max_chunk_chars,
+                         corpus->roots[i].chunk_overlap);
+        if (n > 0) w += (size_t)n;
+    }
+    char dummy[512];
+    if (!td3_cache_path_for_dir(corpus->root_dir, dummy, sizeof(dummy))) return false;
+    const char *sl = strrchr(dummy, '/');
+    if (!sl) return false;
+    size_t dlen = (size_t)(sl - dummy);
+    uint64_t h = td3_fnv1a_64(key, w);
+    int n = snprintf(out_path, out_cap, "%.*s/%016llx.td3cache", (int)dlen, dummy, (unsigned long long)h);
+    return n > 0 && (size_t)n < out_cap;
+}
+
 size_t td3_cache_load_merge(
     const char *cache_path,
     td3_corpus *corpus,
@@ -93,28 +123,68 @@ size_t td3_cache_load_merge(
     }
 
     cache_header hdr;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size < (off_t)sizeof(hdr)) {
+        td3_log_warn("cache", "invalid or unreadable cache file '%s'", cache_path);
+        fclose(f);
+        if (!out_matched_mask) td3_free(mask);
+        return 0;
+    }
+
     if (fread(&hdr, sizeof(hdr), 1, f) != 1 ||
         hdr.magic != TD3_CACHE_MAGIC ||
         hdr.version != TD3_CACHE_VERSION ||
         hdr.embed_dim == 0 ||
-        hdr.node_count == 0) {
+        hdr.embed_dim > TD3_CACHE_MAX_DIM ||
+        hdr.node_count == 0 ||
+        hdr.node_count > TD3_CACHE_MAX_NODES) {
+        td3_log_warn("cache", "corrupt or incompatible cache header in '%s'", cache_path);
         fclose(f);
         if (!out_matched_mask) td3_free(mask);
         return 0;
     }
 
     size_t n = (size_t)hdr.node_count;
-    cache_record *recs = (cache_record *)td3_alloc(n * sizeof(*recs));
+    uint64_t rec_bytes = (uint64_t)n * (uint64_t)sizeof(cache_record);
+    uint64_t emb_floats_u64 = (uint64_t)n * (uint64_t)hdr.embed_dim;
+    uint64_t emb_bytes = emb_floats_u64 * (uint64_t)sizeof(float);
+    uint64_t expected_sz = (uint64_t)sizeof(hdr) + rec_bytes + emb_bytes;
+    if (emb_floats_u64 > SIZE_MAX / sizeof(float) ||
+        rec_bytes > SIZE_MAX ||
+        expected_sz != (uint64_t)st.st_size) {
+        td3_log_warn("cache", "truncated or size-mismatched cache '%s' (expected %llu, got %lld bytes)",
+                     cache_path, (unsigned long long)expected_sz, (long long)st.st_size);
+        fclose(f);
+        if (!out_matched_mask) td3_free(mask);
+        return 0;
+    }
+
+    cache_record *recs = (cache_record *)td3_try_alloc((size_t)rec_bytes);
+    if (!recs) {
+        td3_log_err("cache", "out of memory loading cache records from '%s'", cache_path);
+        fclose(f);
+        if (!out_matched_mask) td3_free(mask);
+        return 0;
+    }
     if (fread(recs, sizeof(*recs), n, f) != n) {
+        td3_log_warn("cache", "short read on cache records in '%s'", cache_path);
         td3_free(recs);
         fclose(f);
         if (!out_matched_mask) td3_free(mask);
         return 0;
     }
 
-    size_t emb_floats = n * (size_t)hdr.embed_dim;
-    float *embs = (float *)td3_alloc(emb_floats * sizeof(float));
+    size_t emb_floats = (size_t)emb_floats_u64;
+    float *embs = (float *)td3_try_alloc((size_t)emb_bytes);
+    if (!embs) {
+        td3_log_err("cache", "out of memory loading cache embeddings from '%s'", cache_path);
+        td3_free(recs);
+        fclose(f);
+        if (!out_matched_mask) td3_free(mask);
+        return 0;
+    }
     if (fread(embs, sizeof(float), emb_floats, f) != emb_floats) {
+        td3_log_warn("cache", "short read on cache embeddings in '%s'", cache_path);
         td3_free(embs);
         td3_free(recs);
         fclose(f);
@@ -122,6 +192,26 @@ size_t td3_cache_load_merge(
         return 0;
     }
     fclose(f);
+
+    /* Reject caches containing NaN/Inf in positions or embeddings */
+    for (size_t i = 0; i < n; ++i) {
+        if (!isfinite(recs[i].pos3d[0]) || !isfinite(recs[i].pos3d[1]) || !isfinite(recs[i].pos3d[2])) {
+            td3_log_warn("cache", "non-finite pos3d in cache '%s' at record %zu; ignoring cache", cache_path, i);
+            td3_free(embs);
+            td3_free(recs);
+            if (!out_matched_mask) td3_free(mask);
+            return 0;
+        }
+    }
+    for (size_t i = 0; i < emb_floats; ++i) {
+        if (!isfinite(embs[i])) {
+            td3_log_warn("cache", "non-finite embedding value in cache '%s'; ignoring cache", cache_path);
+            td3_free(embs);
+            td3_free(recs);
+            if (!out_matched_mask) td3_free(mask);
+            return 0;
+        }
+    }
 
     if (!td3_corpus_alloc_embeddings(corpus, hdr.embed_dim)) {
         td3_free(embs);
@@ -202,12 +292,13 @@ bool td3_cache_save_masked(const char *cache_path, const td3_corpus *corpus, con
         out_count++;
     }
 
-    size_t tmp_len = strlen(cache_path) + 5u;
+    size_t tmp_len = strlen(cache_path) + 32u;
     char *tmp_path = (char *)td3_alloc(tmp_len);
-    snprintf(tmp_path, tmp_len, "%s.tmp", cache_path);
+    snprintf(tmp_path, tmp_len, "%s.tmp.%ld", cache_path, (long)getpid());
 
     FILE *f = fopen(tmp_path, "wb");
     if (!f) {
+        td3_log_errno("cache", "open temp cache", tmp_path);
         td3_free(tmp_path);
         return false;
     }
@@ -255,9 +346,24 @@ bool td3_cache_save_masked(const char *cache_path, const td3_corpus *corpus, con
         }
     }
 
-    if (fclose(f) != 0) ok = false;
+    if (ok && fflush(f) != 0) {
+        td3_log_errno("cache", "fflush", tmp_path);
+        ok = false;
+    }
+    if (ok && fsync(fileno(f)) != 0) {
+        td3_log_errno("cache", "fsync", tmp_path);
+        ok = false;
+    }
+    if (fclose(f) != 0) {
+        td3_log_errno("cache", "fclose", tmp_path);
+        ok = false;
+    }
     if (ok) {
-        if (rename(tmp_path, cache_path) != 0) ok = false;
+        if (rename(tmp_path, cache_path) != 0) {
+            td3_log_errno("cache", "rename cache", cache_path);
+            remove(tmp_path);
+            ok = false;
+        }
     } else {
         remove(tmp_path);
     }

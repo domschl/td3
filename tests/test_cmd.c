@@ -35,7 +35,10 @@ int main(void) {
     TD3_ASSERT(strcmp(reg.entries[idx[0]].id, "note.rename") == 0);
 
     size_t n_font = td3_cmd_registry_filter(&reg, "font", TD3_WHEN_ALWAYS, idx, 32u);
-    TD3_ASSERT_EQ(n_font, 3u);
+    TD3_ASSERT(n_font >= 3u);
+    TD3_ASSERT(strncmp(reg.entries[idx[0]].id, "view.font_", 10u) == 0);
+    TD3_ASSERT(strncmp(reg.entries[idx[1]].id, "view.font_", 10u) == 0);
+    TD3_ASSERT(strncmp(reg.entries[idx[2]].id, "view.font_", 10u) == 0);
 
     /* Wikilink autocomplete extraction */
     size_t open_pos = 0, plen = 0;
@@ -66,6 +69,22 @@ int main(void) {
 
     const char *t5 = "See [[\nnew line";
     TD3_ASSERT(!td3_wikilink_ac_extract(t5, strlen(t5), strlen(t5), &open_pos, &pref, &plen, &has_close));
+
+    /* UX Step 3 M2: Help & Settings dynamic markdown generators */
+    td3_config cfg;
+    td3_config_init_defaults(&cfg);
+    size_t hlen = 0, slen = 0;
+    char *help_md = td3_generate_help_markdown(&reg, &cfg, &hlen);
+    char *set_md = td3_generate_settings_markdown(&cfg, &slen);
+    TD3_ASSERT(help_md != NULL && hlen > 100u);
+    TD3_ASSERT(strstr(help_md, "Keyboard Shortcuts") != NULL);
+    TD3_ASSERT(strstr(help_md, "All Registered Commands") != NULL);
+    TD3_ASSERT(set_md != NULL && slen > 100u);
+    TD3_ASSERT(strstr(set_md, "Effective Configuration") != NULL);
+    TD3_ASSERT(strstr(set_md, "font_size") != NULL);
+    td3_free(help_md);
+    td3_free(set_md);
+    td3_config_destroy(&cfg);
 
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);

@@ -256,7 +256,19 @@ static void append_inline(td3_inline **head, td3_inline **tail, td3_inline *node
     *tail = node;
 }
 
+#define TD3_PARSE_MAX_DEPTH 64u
+static _Thread_local uint32_t g_parse_inline_depth = 0u;
+static _Thread_local uint32_t g_parse_block_depth = 0u;
+
 static td3_inline *parse_inlines(const char *src, size_t len, uint32_t base_off, td3_arena *arena) {
+    if (g_parse_inline_depth >= TD3_PARSE_MAX_DEPTH) {
+        if (len == 0) return NULL;
+        td3_inline *t = new_inline(arena, TD3_INL_TEXT, base_off, base_off + (uint32_t)len, base_off, base_off + (uint32_t)len);
+        t->text = arena_strndup(arena, src, len);
+        t->text_len = len;
+        return t;
+    }
+    g_parse_inline_depth++;
     td3_inline *head = NULL;
     td3_inline *tail = NULL;
     size_t i = 0;
@@ -559,6 +571,7 @@ static td3_inline *parse_inlines(const char *src, size_t len, uint32_t base_off,
         t->text_len = len - plain_start;
         append_inline(&head, &tail, t);
     }
+    g_parse_inline_depth--;
     return head;
 }
 
@@ -728,9 +741,14 @@ static size_t parse_frontmatter(const char *src, size_t len, td3_frontmatter *fm
 }
 
 static td3_block *parse_blocks(const char *src, size_t len, uint32_t base_off, td3_arena *arena) {
+    if (g_parse_block_depth >= TD3_PARSE_MAX_DEPTH) {
+        return NULL;
+    }
+    g_parse_block_depth++;
     td3_block *head = NULL;
     td3_block *tail = NULL;
     size_t pos = 0;
+    bool in_exec_result = false;
 
     while (pos < len) {
         size_t le = find_line_end(src, len, pos);
@@ -847,6 +865,18 @@ static td3_block *parse_blocks(const char *src, size_t len, uint32_t base_off, t
             b->inlines = parse_inlines(line + hcontent, llen - hcontent, b->content_start, arena);
             append_block(&head, &tail, b);
             pos = b_end;
+            continue;
+        }
+
+        /* Hide td3:result HTML comment sentinels in rendered view (preserved in raw editor) */
+        if (llen == 19u && memcmp(line, "<!-- td3:result -->", 19u) == 0) {
+            in_exec_result = true;
+            pos = next_line(src, len, le);
+            continue;
+        }
+        if (llen == 20u && memcmp(line, "<!-- /td3:result -->", 20u) == 0) {
+            in_exec_result = false;
+            pos = next_line(src, len, le);
             continue;
         }
 
@@ -1055,7 +1085,34 @@ static td3_block *parse_blocks(const char *src, size_t len, uint32_t base_off, t
         append_block(&head, &tail, pb);
     }
 
+    if (in_exec_result) {
+        /* unused */
+    }
+    g_parse_block_depth--;
     return head;
+}
+
+static void tag_exec_result_blocks(const char *src, size_t len, td3_block *first_blk) {
+    const char *s_tag = "<!-- td3:result -->";
+    const char *e_tag = "<!-- /td3:result -->";
+    const size_t s_len = 19u;
+    const size_t e_len = 20u;
+
+    size_t pos = 0;
+    while (pos < len) {
+        const char *hit = strstr(src + pos, s_tag);
+        if (!hit) break;
+        size_t r_start = (size_t)(hit - src) + s_len;
+        const char *end_hit = strstr(src + r_start, e_tag);
+        if (!end_hit) break;
+        size_t r_end = (size_t)(end_hit - src);
+        for (td3_block *b = first_blk; b; b = b->next) {
+            if (b->byte_start >= r_start && b->byte_start < r_end) {
+                b->is_exec_result = true;
+            }
+        }
+        pos = r_end + e_len;
+    }
 }
 
 td3_doc *td3_parse_document(const char *src, size_t len, td3_arena *arena) {
@@ -1071,5 +1128,8 @@ td3_doc *td3_parse_document(const char *src, size_t len, td3_arena *arena) {
 
     size_t body_off = parse_frontmatter(src, len, &doc->frontmatter, arena);
     doc->first_block = parse_blocks(src + body_off, len - body_off, (uint32_t)body_off, arena);
+    if (doc->first_block && len > body_off) {
+        tag_exec_result_blocks(src, len, doc->first_block);
+    }
     return doc;
 }

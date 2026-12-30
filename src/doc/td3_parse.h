@@ -80,6 +80,7 @@ struct td3_block {
     int list_start;
     bool is_task;
     bool task_checked;
+    bool is_exec_result;
 
     const char *info;        /* CODE_FENCE language */
     size_t info_len;

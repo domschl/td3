@@ -561,6 +561,130 @@ static void test_add_doc(void) {
     rmdir(dir);
 }
 
+static void test_multi_root_and_overlap(void) {
+    char t1[] = "/tmp/td3_mr_a_XXXXXX";
+    char t2[] = "/tmp/td3_mr_b_XXXXXX";
+    TD3_ASSERT(mkdtemp(t1) != NULL && mkdtemp(t2) != NULL);
+
+    char p1[512], p2[512];
+    snprintf(p1, sizeof(p1), "%s/short.md", t1);
+    write_text_file(p1, "# Short\n\nHello wiki.\n");
+
+    /* Single long paragraph > 120 chars to exercise mid-section chunk_overlap */
+    snprintf(p2, sizeof(p2), "%s/long.md", t2);
+    char long_buf[512];
+    memset(long_buf, 'a', 400);
+    long_buf[400] = '\0';
+    for (size_t i = 20; i < 400; i += 20) long_buf[i] = ' ';
+    write_text_file(p2, long_buf);
+
+    td3_corpus_root roots[2];
+    memset(roots, 0, sizeof(roots));
+    snprintf(roots[0].name, sizeof(roots[0].name), "Wiki");
+    snprintf(roots[0].root_dir, sizeof(roots[0].root_dir), "%s", t1);
+    roots[0].max_chunk_chars = 1800u;
+    roots[0].chunk_overlap = 0u;
+    roots[0].enabled = true;
+    roots[0].allow_auto_run = true;
+
+    snprintf(roots[1].name, sizeof(roots[1].name), "Books");
+    snprintf(roots[1].root_dir, sizeof(roots[1].root_dir), "%s", t2);
+    roots[1].max_chunk_chars = 120u;
+    roots[1].chunk_overlap = 30u;
+    roots[1].enabled = true;
+    roots[1].allow_auto_run = false;
+
+    td3_corpus *c = td3_corpus_scan_multi(roots, 2u, 0u);
+    TD3_ASSERT(c != NULL && c->doc_count == 2u && c->root_count == 2u);
+
+    int64_t di_wiki = td3_corpus_resolve_wikilink(c, "Short");
+    int64_t di_book = td3_corpus_resolve_wikilink(c, "long");
+    TD3_ASSERT(di_wiki >= 0 && di_book >= 0);
+    TD3_ASSERT(td3_corpus_doc_allow_autorun(c, di_wiki) == true);
+    TD3_ASSERT(td3_corpus_doc_allow_autorun(c, di_book) == false);
+    TD3_ASSERT(strcmp(td3_corpus_doc_root(c, di_book), t2) == 0);
+
+    /* Verify mid-section overlap exists between consecutive chunks of long.md */
+    TD3_ASSERT(c->docs[di_book].chunk_count >= 3u);
+    size_t f0 = c->docs[di_book].first_chunk;
+    TD3_ASSERT(c->nodes[f0 + 1u].byte_start < c->nodes[f0].byte_end);
+    TD3_ASSERT(c->nodes[f0 + 1u].byte_start > c->nodes[f0].byte_start);
+
+    /* Multi-root file tree groups docs under Wiki and Books */
+    td3_file_tree *ft = td3_file_tree_build(c);
+    TD3_ASSERT(ft != NULL);
+    int top_dirs = 0;
+    for (int32_t ni = ft->first_root; ni >= 0; ni = ft->nodes[ni].next_sibling) {
+        if (ft->nodes[ni].is_dir) top_dirs++;
+    }
+    TD3_ASSERT_EQ(top_dirs, 2);
+    td3_file_tree_destroy(ft);
+
+    td3_corpus_destroy(c);
+    remove(p1); rmdir(t1);
+    remove(p2); rmdir(t2);
+}
+
+static void test_corrupt_cache_rejection(void) {
+    char tmpl[] = "/tmp/td3_test_badc_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TD3_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    char p1[512], cache_file[544];
+    snprintf(p1, sizeof(p1), "%s/a.md", dir);
+    write_text_file(p1, "# A\nHello world\n");
+    snprintf(cache_file, sizeof(cache_file), "%s/bad.td3cache", dir);
+
+    td3_corpus *c = td3_corpus_scan(dir, 0, 512u);
+    TD3_ASSERT(c != NULL && c->node_count >= 1u);
+
+    /* (a) Truncated cache file */
+    FILE *f = fopen(cache_file, "wb");
+    TD3_ASSERT(f != NULL);
+    if (f) {
+        const char stub[8] = "TD3C\x01\x00\x00";
+        fwrite(stub, 1u, sizeof(stub), f);
+        fclose(f);
+    }
+    bool *mask = NULL;
+    bool has_layout = false;
+    TD3_ASSERT_EQ(td3_cache_load_merge(cache_file, c, &mask, &has_layout), 0u);
+    TD3_ASSERT(!has_layout);
+    td3_free(mask);
+
+    /* (b) Corrupt header with absurd node_count */
+    struct {
+        uint32_t magic;
+        uint32_t version;
+        uint32_t embed_dim;
+        uint32_t reserved;
+        uint64_t node_count;
+    } hdr = { 0x43334454u, 1u, 4u, 0u, 0x7FFFFFFFull };
+    f = fopen(cache_file, "wb");
+    TD3_ASSERT(f != NULL);
+    if (f) {
+        fwrite(&hdr, sizeof(hdr), 1u, f);
+        fclose(f);
+    }
+    mask = NULL;
+    TD3_ASSERT_EQ(td3_cache_load_merge(cache_file, c, &mask, &has_layout), 0u);
+    td3_free(mask);
+
+    /* (c) Cache containing NaN in pos3d */
+    TD3_ASSERT(td3_corpus_alloc_embeddings(c, 4u));
+    c->nodes[0].pos3d.x = NAN;
+    TD3_ASSERT(td3_cache_save(cache_file, c));
+    mask = NULL;
+    TD3_ASSERT_EQ(td3_cache_load_merge(cache_file, c, &mask, &has_layout), 0u);
+    td3_free(mask);
+
+    td3_corpus_destroy(c);
+    remove(cache_file);
+    remove(p1);
+    rmdir(dir);
+}
+
 int main(void) {
     test_corpus_cache_and_knn();
     test_oversized_block_and_masked_cache();
@@ -572,6 +696,8 @@ int main(void) {
     test_umap_clusters();
     test_umap_incremental();
     test_add_doc();
+    test_multi_root_and_overlap();
+    test_corrupt_cache_rejection();
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);
     if (g_td3_test_failures != 0) return 1;

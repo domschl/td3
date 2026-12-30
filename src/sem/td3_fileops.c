@@ -1,5 +1,6 @@
 #include "sem/td3_fileops.h"
 
+#include "core/td3_log.h"
 #include "core/td3_mem.h"
 #include "doc/td3_parse.h"
 
@@ -10,6 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static bool str_eq_ci_n(const char *a, size_t alen, const char *b, size_t blen) {
     if (alen != blen) return false;
@@ -44,19 +46,33 @@ static char *read_file_all(const char *path, size_t *out_len) {
 
 bool td3_write_file_atomic(const char *path, const char *data, size_t len) {
     if (!path || !path[0]) return false;
-    size_t tmp_cap = strlen(path) + 8u;
+    size_t tmp_cap = strlen(path) + 32u;
     char *tmp = (char *)td3_alloc(tmp_cap);
-    snprintf(tmp, tmp_cap, "%s.td3tmp", path);
+    snprintf(tmp, tmp_cap, "%s.td3tmp.%ld", path, (long)getpid());
 
     FILE *f = fopen(tmp, "wb");
     if (!f) {
+        td3_log_errno("fileops", "open temp file", tmp);
         td3_free(tmp);
         return false;
     }
     bool ok = (len == 0) || (fwrite(data, 1u, len, f) == len);
-    if (fclose(f) != 0) ok = false;
+    if (!ok) td3_log_errno("fileops", "fwrite", tmp);
+    if (ok && fflush(f) != 0) {
+        td3_log_errno("fileops", "fflush", tmp);
+        ok = false;
+    }
+    if (ok && fsync(fileno(f)) != 0) {
+        td3_log_errno("fileops", "fsync", tmp);
+        ok = false;
+    }
+    if (fclose(f) != 0) {
+        td3_log_errno("fileops", "fclose", tmp);
+        ok = false;
+    }
     if (ok) {
         if (rename(tmp, path) != 0) {
+            td3_log_errno("fileops", "rename", path);
             remove(tmp);
             ok = false;
         }
@@ -65,6 +81,35 @@ bool td3_write_file_atomic(const char *path, const char *data, size_t len) {
     }
     td3_free(tmp);
     return ok;
+}
+
+static bool rename_or_copy_file(const char *src, const char *dst) {
+    if (!src || !dst || !src[0] || !dst[0]) return false;
+    if (rename(src, dst) == 0) {
+        return true;
+    }
+    if (errno != EXDEV) {
+        td3_log_errno("fileops", "rename", dst);
+        return false;
+    }
+    /* Cross-device move (e.g. XDG Trash on another mount): copy atomically, then unlink */
+    size_t len = 0;
+    char *buf = read_file_all(src, &len);
+    if (!buf) {
+        td3_log_errno("fileops", "read for cross-device move", src);
+        return false;
+    }
+    bool wrote = td3_write_file_atomic(dst, buf, len);
+    td3_free(buf);
+    if (!wrote) {
+        return false;
+    }
+    if (unlink(src) != 0) {
+        td3_log_errno("fileops", "unlink after cross-device copy", src);
+        (void)unlink(dst);
+        return false;
+    }
+    return true;
 }
 
 typedef struct wl_span {
@@ -429,7 +474,7 @@ bool td3_trash_file(const char *abs_path, const char *trash_root_override) {
     if (ilen <= 0 || !td3_write_file_atomic(dst_info, info_body, (size_t)ilen)) {
         return false;
     }
-    if (rename(abs_path, dst_file) != 0) {
+    if (!rename_or_copy_file(abs_path, dst_file)) {
         remove(dst_info);
         return false;
     }
@@ -440,6 +485,9 @@ static bool valid_rel_dir(const char *dir) {
     if (!dir) return false;
     if (dir[0] == '\0') return true;
     if (dir[0] == '/') return false;
+    for (const char *c = dir; *c; ++c) {
+        if ((unsigned char)*c < 0x20u || (unsigned char)*c == 0x7fu) return false;
+    }
     const char *p = dir;
     while (*p) {
         const char *sl = strchr(p, '/');
@@ -519,12 +567,13 @@ bool td3_fileops_rename(
 
     char new_rel[1024];
     char new_abs[1536];
+    const char *doc_root = td3_corpus_doc_root(corpus, doc_idx);
     if (rel_dir[0]) {
         snprintf(new_rel, sizeof(new_rel), "%s/%s", rel_dir, fname);
     } else {
         snprintf(new_rel, sizeof(new_rel), "%s", fname);
     }
-    snprintf(new_abs, sizeof(new_abs), "%s/%s", corpus->root_dir, new_rel);
+    snprintf(new_abs, sizeof(new_abs), "%s/%s", doc_root, new_rel);
 
     if (strcmp(new_abs, doc->path) == 0) {
         if (out_res) out_res->ok = true;
@@ -631,14 +680,15 @@ bool td3_fileops_move(
     char new_rel[1024];
     char new_abs[1536];
     char target_dir_abs[1024];
+    const char *doc_root = td3_corpus_doc_root(corpus, doc_idx);
     if (clean_dir[0]) {
-        snprintf(target_dir_abs, sizeof(target_dir_abs), "%s/%s", corpus->root_dir, clean_dir);
+        snprintf(target_dir_abs, sizeof(target_dir_abs), "%s/%s", doc_root, clean_dir);
         snprintf(new_rel, sizeof(new_rel), "%s/%s", clean_dir, base);
     } else {
-        snprintf(target_dir_abs, sizeof(target_dir_abs), "%s", corpus->root_dir);
+        snprintf(target_dir_abs, sizeof(target_dir_abs), "%s", doc_root);
         snprintf(new_rel, sizeof(new_rel), "%s", base);
     }
-    snprintf(new_abs, sizeof(new_abs), "%s/%s", corpus->root_dir, new_rel);
+    snprintf(new_abs, sizeof(new_abs), "%s/%s", doc_root, new_rel);
 
     if (strcmp(new_abs, doc->path) == 0) {
         return true;
@@ -650,7 +700,7 @@ bool td3_fileops_move(
     }
 
     mkdir_p_ops(target_dir_abs);
-    if (rename(doc->path, new_abs) != 0) {
+    if (!rename_or_copy_file(doc->path, new_abs)) {
         set_err(err_buf, err_cap, strerror(errno));
         return false;
     }

@@ -1,4 +1,5 @@
 #include "core/td3_mem.h"
+#include "doc/td3_math_parse.h"
 #include "doc/td3_parse.h"
 #include "test_common.h"
 
@@ -150,9 +151,41 @@ static void test_table_interrupts_paragraph(void) {
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
 }
 
+static void test_deep_nesting_bounds(void) {
+    td3_arena arena;
+    td3_arena_init(&arena, 32u * 1024u);
+
+    /* 200 nested LaTeX braces */
+    char latex[512];
+    size_t pos = 0;
+    for (int i = 0; i < 200; ++i) latex[pos++] = '{';
+    latex[pos++] = 'x';
+    for (int i = 0; i < 200; ++i) latex[pos++] = '}';
+    latex[pos] = '\0';
+    td3_math_node *mn = td3_math_parse(latex, pos, &arena);
+    TD3_ASSERT(mn != NULL);
+
+    /* 200 nested Markdown blockquotes */
+    char md[512];
+    pos = 0;
+    for (int i = 0; i < 200; ++i) {
+        md[pos++] = '>';
+        md[pos++] = ' ';
+    }
+    md[pos++] = 'x';
+    md[pos++] = '\n';
+    md[pos] = '\0';
+    td3_doc *doc = td3_parse_document(md, pos, &arena);
+    TD3_ASSERT(doc != NULL);
+
+    td3_arena_destroy(&arena);
+    TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
+}
+
 int main(void) {
     test_frontmatter_and_blocks();
     test_table_interrupts_paragraph();
+    test_deep_nesting_bounds();
     if (g_td3_test_failures != 0) return 1;
     printf("test_parse: OK\n");
     return 0;

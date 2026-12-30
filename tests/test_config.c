@@ -171,6 +171,11 @@ int main(void) {
     TD3_ASSERT(strstr(gtxt, "font_size = 24") != NULL);
     TD3_ASSERT(strstr(gtxt, "mock = true") == NULL);
     TD3_ASSERT(strstr(gtxt, "calibre = \"calibre\"") != NULL);
+    TD3_ASSERT(strstr(gtxt, "[exec.runners]") != NULL);
+    TD3_ASSERT(strstr(gtxt, "python = [\"python3\", \"-c\", \"{{code}}\"]") != NULL);
+    TD3_ASSERT(strstr(gtxt, "bash = [") != NULL);
+    TD3_ASSERT(strstr(gtxt, "maxima = [") != NULL);
+    TD3_ASSERT(strstr(gtxt, "# [[corpora]]") != NULL);
     td3_free(gtxt);
 
     td3_config rt;
@@ -183,6 +188,66 @@ int main(void) {
     TD3_ASSERT(rt.embed_mock == false);
     td3_config_destroy(&rt);
     td3_config_destroy(&gen);
+
+    /* UX Step 3 M3/M4: [exec], [exec.runners], and [[corpora]] parsing */
+    td3_config s3;
+    td3_config_init_defaults(&s3);
+    const char *s3_toml =
+        "[exec]\n"
+        "enabled = true\n"
+        "auto_run = \"on_open\"\n"
+        "result_mode = \"volatile\"\n"
+        "timeout_sec = 30\n"
+        "\n"
+        "[document]\n"
+        "code_header = false\n"
+        "code_visibility = \"hide_autorun\"\n"
+        "\n"
+        "[exec.runners]\n"
+        "python = [\"uv\", \"run\", \"python\", \"-c\", \"{{code}}\"]\n"
+        "\n"
+        "[[corpora]]\n"
+        "name = \"Wiki\"\n"
+        "dir = \"~/Wiki\"\n"
+        "enabled = true\n"
+        "max_chunk_chars = 1800\n"
+        "chunk_overlap = 0\n"
+        "allow_auto_run = true\n"
+        "\n"
+        "[[corpora]]\n"
+        "name = \"Books\"\n"
+        "dir = \"~/Books\"\n"
+        "enabled = false\n"
+        "max_chunk_chars = 3000\n"
+        "chunk_overlap = 400\n"
+        "allow_auto_run = false\n";
+    TD3_ASSERT(td3_config_load_str(&s3, s3_toml, strlen(s3_toml)));
+    TD3_ASSERT(strcmp(s3.exec_auto_run, "on_open") == 0);
+    TD3_ASSERT(strcmp(s3.exec_result_mode, "volatile") == 0);
+    TD3_ASSERT(s3.code_header == false);
+    TD3_ASSERT(strcmp(s3.code_visibility, "hide_autorun") == 0);
+    TD3_ASSERT_EQ(s3.exec_timeout_sec, 30u);
+    const td3_exec_runner *pyr = td3_config_find_exec_runner(&s3, "py");
+    TD3_ASSERT(pyr != NULL && pyr->argc == 5u && strcmp(pyr->argv[0], "uv") == 0);
+    TD3_ASSERT_EQ(s3.corpus_count, 2u);
+    TD3_ASSERT(strcmp(s3.corpora[0].name, "Wiki") == 0 && s3.corpora[0].allow_auto_run == true);
+    TD3_ASSERT(strcmp(s3.corpora[1].name, "Books") == 0 && s3.corpora[1].enabled == false && s3.corpora[1].chunk_overlap == 400u);
+
+    /* Save & reload preserves custom [exec.runners] override */
+    char rt_dir[] = "/tmp/td3_cfg_rt_XXXXXX";
+    TD3_ASSERT(mkdtemp(rt_dir) != NULL);
+    snprintf(s3.config_path, sizeof(s3.config_path), "%s/config.toml", rt_dir);
+    TD3_ASSERT(td3_config_save_file(&s3));
+    td3_config s3_rt;
+    td3_config_init_defaults(&s3_rt);
+    TD3_ASSERT(td3_config_load_file(&s3_rt, s3.config_path));
+    const td3_exec_runner *pyr_rt = td3_config_find_exec_runner(&s3_rt, "python");
+    TD3_ASSERT(pyr_rt != NULL && pyr_rt->argc == 5u && strcmp(pyr_rt->argv[0], "uv") == 0);
+    TD3_ASSERT_EQ(s3_rt.corpus_count, 2u);
+    td3_config_destroy(&s3_rt);
+    unlink(s3.config_path);
+    rmdir(rt_dir);
+    td3_config_destroy(&s3);
 
     unlink(gen.config_path);
     char nested[512];

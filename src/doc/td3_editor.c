@@ -1,5 +1,8 @@
 #include "doc/td3_editor.h"
 
+#include "core/td3_log.h"
+
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -168,12 +171,14 @@ void td3_editor_load(
     ed->dirty = false;
     ed->revision++;
 
-    ed->path[0] = '\0';
-    if (path && path[0]) {
-        size_t plen = strlen(path);
-        if (plen >= sizeof(ed->path)) plen = sizeof(ed->path) - 1u;
-        memcpy(ed->path, path, plen);
-        ed->path[plen] = '\0';
+    if (path != ed->path) {
+        ed->path[0] = '\0';
+        if (path && path[0]) {
+            size_t plen = strlen(path);
+            if (plen >= sizeof(ed->path)) plen = sizeof(ed->path) - 1u;
+            memcpy(ed->path, path, plen);
+            ed->path[plen] = '\0';
+        }
     }
 }
 
@@ -440,8 +445,13 @@ bool td3_editor_copy(td3_editor *ed) {
 
     FILE *p = popen("wl-copy 2>/dev/null", "w");
     if (p) {
-        (void)fwrite(ed->text + s, 1u, n, p);
-        (void)pclose(p);
+        if (n > 0 && fwrite(ed->text + s, 1u, n, p) != n) {
+            td3_log_warn("editor", "short write to wl-copy");
+        }
+        int pc = pclose(p);
+        if (pc != 0) {
+            td3_log_warn("editor", "wl-copy exited with status %d", pc);
+        }
     }
     return true;
 }
@@ -493,24 +503,34 @@ bool td3_editor_paste(td3_editor *ed) {
 }
 
 bool td3_editor_save_atomic(td3_editor *ed) {
-    if (!ed || !ed->loaded || !ed->path[0]) return false;
+    if (!ed || !ed->loaded || !ed->path[0]) {
+        td3_log_err("editor", "cannot save: editor not loaded or empty path");
+        return false;
+    }
     char tmp_path[1100];
     int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.td3tmp.%ld", ed->path, (long)getpid());
     if (wn <= 0 || (size_t)wn >= sizeof(tmp_path)) return false;
 
     FILE *f = fopen(tmp_path, "wb");
-    if (!f) return false;
+    if (!f) {
+        td3_log_errno("editor", "open temp file", tmp_path);
+        return false;
+    }
     bool ok = true;
     if (ed->len > 0 && fwrite(ed->text, 1u, ed->len, f) != ed->len) {
+        td3_log_errno("editor", "fwrite", tmp_path);
         ok = false;
     }
     if (ok && fflush(f) != 0) {
+        td3_log_errno("editor", "fflush", tmp_path);
         ok = false;
     }
     if (ok && fsync(fileno(f)) != 0) {
+        td3_log_errno("editor", "fsync", tmp_path);
         ok = false;
     }
     if (fclose(f) != 0) {
+        td3_log_errno("editor", "fclose", tmp_path);
         ok = false;
     }
     if (!ok) {
@@ -518,6 +538,7 @@ bool td3_editor_save_atomic(td3_editor *ed) {
         return false;
     }
     if (rename(tmp_path, ed->path) != 0) {
+        td3_log_errno("editor", "rename", ed->path);
         remove(tmp_path);
         return false;
     }

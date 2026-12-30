@@ -4,10 +4,13 @@
 #include <stdbool.h>
 #include <string.h>
 
+#define TD3_MATH_MAX_DEPTH 64u
+
 typedef struct math_parser {
     const char *src;
     size_t len;
     size_t pos;
+    uint32_t depth;
     td3_arena *arena;
 } math_parser;
 
@@ -255,6 +258,11 @@ static size_t utf8_char_len(unsigned char c) {
 static td3_math_node *parse_atom(math_parser *p) {
     skip_ws(p);
     if (p->pos >= p->len) return NULL;
+    if (p->depth >= TD3_MATH_MAX_DEPTH) {
+        size_t start = p->pos;
+        p->pos++;
+        return make_symbol(p->arena, p->src + start, 1u);
+    }
 
     char ch = p->src[p->pos];
     if (ch == '{') {
@@ -411,6 +419,10 @@ static td3_math_node *parse_scripted_atom(math_parser *p) {
 
 static td3_math_node *parse_row(math_parser *p, char stop_char, bool stop_right, bool stop_env) {
     td3_math_node *row = new_node(p->arena, TD3_MATH_ROW);
+    if (p->depth >= TD3_MATH_MAX_DEPTH) {
+        return row;
+    }
+    p->depth++;
     td3_math_node *tail = NULL;
 
     while (p->pos < p->len) {
@@ -439,6 +451,7 @@ static td3_math_node *parse_row(math_parser *p, char stop_char, bool stop_right,
         }
         tail = atom;
     }
+    p->depth--;
     return row;
 }
 
@@ -448,6 +461,7 @@ td3_math_node *td3_math_parse(const char *src, size_t len, td3_arena *arena) {
         .src = src,
         .len = len,
         .pos = 0,
+        .depth = 0,
         .arena = arena
     };
     return parse_row(&p, '\0', false, false);

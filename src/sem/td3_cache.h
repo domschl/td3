@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 bool td3_cache_path_for_dir(const char *root_dir, char *out_path, size_t out_cap);
+bool td3_cache_path_for_corpus(const td3_corpus *corpus, char *out_path, size_t out_cap);
 
 /*
  * Loads cached embeddings and 3D positions into corpus for every chunk matching

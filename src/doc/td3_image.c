@@ -1,6 +1,9 @@
 #include "doc/td3_image.h"
 
+#include "core/td3_log.h"
 #include "core/td3_mem.h"
+
+#define TD3_IMAGE_MAX_PIXELS (64ull * 1024ull * 1024ull)
 
 #include <stdio.h>
 #include <jpeglib.h>
@@ -108,7 +111,9 @@ static bool png_decode(FILE *fp, td3_image_data *out) {
     int bit_depth = png_get_bit_depth(png, info);
     int color_type = png_get_color_type(png, info);
 
-    if (w == 0 || h == 0 || w > 16384u || h > 16384u) {
+    if (w == 0 || h == 0 || w > 16384u || h > 16384u ||
+        (uint64_t)w * (uint64_t)h > TD3_IMAGE_MAX_PIXELS) {
+        td3_log_warn("image", "PNG dimensions rejected (%ux%u)", (unsigned)w, (unsigned)h);
         png_destroy_read_struct(&png, &info, NULL);
         return false;
     }
@@ -126,8 +131,15 @@ static bool png_decode(FILE *fp, td3_image_data *out) {
     png_read_update_info(png, info);
 
     size_t rowbytes = (size_t)w * 4u;
-    uint8_t *buf = (uint8_t *)td3_alloc(rowbytes * (size_t)h);
-    png_bytep *row_ptrs = (png_bytep *)td3_alloc((size_t)h * sizeof(*row_ptrs));
+    uint8_t *buf = (uint8_t *)td3_try_alloc(rowbytes * (size_t)h);
+    png_bytep *row_ptrs = (png_bytep *)td3_try_alloc((size_t)h * sizeof(*row_ptrs));
+    if (!buf || !row_ptrs) {
+        td3_log_err("image", "out of memory decoding PNG (%ux%u)", (unsigned)w, (unsigned)h);
+        td3_free(buf);
+        td3_free(row_ptrs);
+        png_destroy_read_struct(&png, &info, NULL);
+        return false;
+    }
     pixels = buf;
     rows = row_ptrs;
     for (png_uint_32 y = 0; y < h; ++y) {
@@ -166,13 +178,22 @@ static bool jpeg_decode(FILE *fp, td3_image_data *out) {
 
     uint32_t w = (uint32_t)cinfo.output_width;
     uint32_t h = (uint32_t)cinfo.output_height;
-    if (w == 0 || h == 0 || w > 16384u || h > 16384u) {
+    if (w == 0 || h == 0 || w > 16384u || h > 16384u ||
+        (uint64_t)w * (uint64_t)h > TD3_IMAGE_MAX_PIXELS) {
+        td3_log_warn("image", "JPEG dimensions rejected (%ux%u)", w, h);
         jpeg_destroy_decompress(&cinfo);
         return false;
     }
 
-    uint8_t *buf = (uint8_t *)td3_alloc((size_t)w * (size_t)h * 4u);
-    uint8_t *line = (uint8_t *)td3_alloc((size_t)w * 3u);
+    uint8_t *buf = (uint8_t *)td3_try_alloc((size_t)w * (size_t)h * 4u);
+    uint8_t *line = (uint8_t *)td3_try_alloc((size_t)w * 3u);
+    if (!buf || !line) {
+        td3_log_err("image", "out of memory decoding JPEG (%ux%u)", w, h);
+        td3_free(buf);
+        td3_free(line);
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
     pixels = buf;
     scan = line;
 

@@ -157,13 +157,36 @@ static void test_corpus_fileops_e2e(void) {
     /* Best-effort temp cleanup */
     char cmd[700];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
-    (void)system(cmd);
+    int rc = system(cmd);
+    (void)rc;
+}
+
+static void test_control_char_path_rejection(void) {
+    char tmpl[] = "/tmp/td3_fops_ctrl_XXXXXX";
+    char *tmp = mkdtemp(tmpl);
+    TD3_ASSERT(tmp != NULL);
+    if (!tmp) return;
+
+    char p[512];
+    snprintf(p, sizeof(p), "%s/a.md", tmp);
+    TD3_ASSERT(td3_write_file_atomic(p, "# A\n", 4u));
+
+    td3_corpus *c = td3_corpus_scan(tmp, 0, 512u);
+    TD3_ASSERT(c != NULL && c->doc_count == 1);
+    char err[128] = {0};
+    TD3_ASSERT(!td3_fileops_move(c, 0, "bad\ndir", err, sizeof(err)));
+    TD3_ASSERT(!td3_fileops_move(c, 0, "../escape", err, sizeof(err)));
+
+    td3_corpus_destroy(c);
+    remove(p);
+    rmdir(tmp);
 }
 
 int main(void) {
     test_rewrite_explicit_wikilinks();
     test_frontmatter_update_context();
     test_corpus_fileops_e2e();
+    test_control_char_path_rejection();
 
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);

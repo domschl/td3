@@ -90,7 +90,8 @@ static void test_template_rendering(void) {
     TD3_ASSERT(fd >= 0);
     if (fd < 0) return;
     const char *tmpl = "---\ncontext: {{rel-path}}\ncreation_date: '{{timestamp}}'\nuuid: {{uuid}}\n---\n\n# {{title}}\n";
-    (void)write(fd, tmpl, strlen(tmpl));
+    ssize_t wr = write(fd, tmpl, strlen(tmpl));
+    TD3_ASSERT_EQ(wr, (ssize_t)strlen(tmpl));
     close(fd);
 
     size_t rlen = 0;
@@ -137,11 +138,31 @@ static void test_wikilink_ac_apply(void) {
     td3_editor_destroy(&ed);
 }
 
+static void test_load_aliased_path(void) {
+    char path[] = "/tmp/td3_alias_test_XXXXXX";
+    int fd = mkstemp(path);
+    TD3_ASSERT(fd >= 0);
+    if (fd < 0) return;
+    close(fd);
+
+    td3_editor ed;
+    td3_editor_init(&ed);
+    td3_editor_load(&ed, path, 0, "initial", 7u);
+    td3_editor_load(&ed, ed.path, 0, "updated", 7u);
+    TD3_ASSERT(strcmp(ed.path, path) == 0);
+    ed.dirty = true;
+    TD3_ASSERT(td3_editor_save_atomic(&ed));
+
+    td3_editor_destroy(&ed);
+    remove(path);
+}
+
 int main(void) {
     test_utf8_edit_and_nav();
     test_atomic_save();
     test_template_rendering();
     test_wikilink_ac_apply();
+    test_load_aliased_path();
     TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);
     if (g_td3_test_failures != 0) return 1;

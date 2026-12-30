@@ -60,8 +60,29 @@ static void test_arena(void) {
     TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);
 }
 
+static void test_try_alloc(void) {
+    TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
+    TD3_ASSERT(td3_try_alloc(SIZE_MAX) == NULL);
+    TD3_ASSERT(td3_try_calloc(SIZE_MAX, 2u) == NULL);
+    TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
+
+    void *p = td3_try_alloc(128u);
+    TD3_ASSERT(p != NULL);
+    memset(p, 0x5A, 128u);
+    TD3_ASSERT_EQ(td3_mem_live_allocs(), 1);
+    td3_free(p);
+
+    uint32_t *z = (uint32_t *)td3_try_calloc(8u, sizeof(uint32_t));
+    TD3_ASSERT(z != NULL);
+    TD3_ASSERT_EQ(z[7], 0u);
+    td3_free(z);
+    TD3_ASSERT_EQ(td3_mem_live_allocs(), 0);
+    TD3_ASSERT_EQ(td3_mem_live_bytes(), 0);
+}
+
 int main(void) {
     test_tracked_heap();
+    test_try_alloc();
     test_arena();
     if (g_td3_test_failures != 0) {
         return 1;

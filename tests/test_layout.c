@@ -369,6 +369,50 @@ int main(void) {
     TD3_ASSERT(saw_ext);
     TD3_ASSERT(saw_wiki);
 
+    /* UX Step 3 M1: Highlighted python code fence emits multiple colored glyph runs */
+    const char *hl_md = "```python\ndef f(x):\n    return x + 42 # ok\n```\n";
+    td3_doc *hl_doc = td3_parse_document(hl_md, strlen(hl_md), &arena);
+    td3_box *hl_root = td3_layout_document(hl_doc, &fonts, 600.0f, &arena);
+    TD3_ASSERT(hl_root != NULL && hl_root->first_child != NULL);
+    int hl_runs = 0;
+    for (const td3_box *line = hl_root->first_child->first_child; line; line = line->next) {
+        if (line->kind == TD3_BOX_HBOX) {
+            for (const td3_box *r = line->first_child; r; r = r->next) {
+                if (r->kind == TD3_BOX_GLYPH_RUN) hl_runs++;
+            }
+        }
+    }
+    TD3_ASSERT(hl_runs >= 6);
+
+    /* Code block header, clickable [Run] badge, is_exec_result tagging & visibility */
+    const char *vis_md =
+        "```python :run :autorun\nprint('hi')\n```\n"
+        "<!-- td3:result -->\n"
+        "```text\nhi\n```\n"
+        "<!-- /td3:result -->\n";
+    td3_doc *vis_doc = td3_parse_document(vis_md, strlen(vis_md), &arena);
+    TD3_ASSERT(vis_doc->first_block != NULL && !vis_doc->first_block->is_exec_result);
+    TD3_ASSERT(vis_doc->first_block->next != NULL && vis_doc->first_block->next->is_exec_result);
+
+    td3_layout_opts vo_all = { .code_header = true, .code_visibility = TD3_CODE_VIS_ALL };
+    td3_layout_opts vo_hide = { .code_header = true, .code_visibility = TD3_CODE_VIS_HIDE_AUTORUN };
+    td3_box *vb_all = td3_layout_document_with_opts(vis_doc, &fonts, 600.0f, &vo_all, NULL, &arena);
+    td3_box *vb_hide = td3_layout_document_with_opts(vis_doc, &fonts, 600.0f, &vo_hide, NULL, &arena);
+    TD3_ASSERT(vb_all->height > vb_hide->height + 20.0f);
+
+    bool saw_run_badge = false;
+    for (float sx = 10.0f; sx < 590.0f && !saw_run_badge; sx += 12.0f) {
+        for (float sy = 4.0f; sy < 40.0f; sy += 6.0f) {
+            td3_link_kind lk = TD3_LINK_NONE;
+            const char *tgt = td3_layout_hit_test_link_ex(vb_all, sx, sy, &lk);
+            if (tgt && lk == TD3_LINK_RUN_BLOCK && strcmp(tgt, "0") == 0) {
+                saw_run_badge = true;
+                break;
+            }
+        }
+    }
+    TD3_ASSERT(saw_run_badge);
+
     float root_h = root->height;
 
     td3_free(text);

@@ -1,5 +1,6 @@
 #include "core/td3_config.h"
 
+#include "core/td3_log.h"
 #include "core/td3_mem.h"
 
 #include <ctype.h>
@@ -8,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static void copy_str(char *dst, size_t cap, const char *src) {
     if (!dst || cap == 0) return;
@@ -90,8 +92,41 @@ void td3_config_init_defaults(td3_config *cfg) {
     cfg->font_size = 22u;
     copy_str(cfg->font_serif, sizeof(cfg->font_serif), "serif");
     copy_str(cfg->font_mono, sizeof(cfg->font_mono), "monospace");
+    cfg->code_header = true;
+    copy_str(cfg->code_visibility, sizeof(cfg->code_visibility), "all");
 
     cfg->open_external_links = true;
+
+    /* [exec] defaults & built-in runners */
+    cfg->exec_enabled = true;
+    copy_str(cfg->exec_auto_run, sizeof(cfg->exec_auto_run), "never");
+    copy_str(cfg->exec_result_mode, sizeof(cfg->exec_result_mode), "save");
+    cfg->exec_timeout_sec = 15u;
+    cfg->exec_max_output = 262144u;
+    {
+        td3_exec_runner *r = &cfg->exec_runners[cfg->exec_runner_count++];
+        copy_str(r->lang, sizeof(r->lang), "python");
+        copy_str(r->argv[0], 256u, "python3");
+        copy_str(r->argv[1], 256u, "-c");
+        copy_str(r->argv[2], 256u, "{{code}}");
+        r->argc = 3u;
+
+        r = &cfg->exec_runners[cfg->exec_runner_count++];
+        copy_str(r->lang, sizeof(r->lang), "bash");
+        copy_str(r->argv[0], 256u, "bash");
+        copy_str(r->argv[1], 256u, "-euo");
+        copy_str(r->argv[2], 256u, "pipefail");
+        copy_str(r->argv[3], 256u, "-c");
+        copy_str(r->argv[4], 256u, "{{code}}");
+        r->argc = 5u;
+
+        r = &cfg->exec_runners[cfg->exec_runner_count++];
+        copy_str(r->lang, sizeof(r->lang), "maxima");
+        copy_str(r->argv[0], 256u, "maxima");
+        copy_str(r->argv[1], 256u, "--very-quiet");
+        copy_str(r->argv[2], 256u, "--batch-string={{code}}");
+        r->argc = 3u;
+    }
 }
 
 void td3_config_destroy(td3_config *cfg) {
@@ -329,11 +364,35 @@ static void set_link_handler(td3_config *cfg, const char *scheme, const char *cm
     }
 }
 
+static void set_exec_runner(
+    td3_config *cfg,
+    const char *lang,
+    char argv[TD3_CONFIG_MAX_CMD_ARGS][256],
+    size_t argc
+) {
+    if (!lang || !lang[0] || argc == 0) return;
+    for (size_t i = 0; i < cfg->exec_runner_count; ++i) {
+        if (str_eq_ci(cfg->exec_runners[i].lang, lang)) {
+            cfg->exec_runners[i].argc = argc;
+            for (size_t k = 0; k < argc; ++k) copy_str(cfg->exec_runners[i].argv[k], 256u, argv[k]);
+            return;
+        }
+    }
+    if (cfg->exec_runner_count < TD3_CONFIG_MAX_RUNNERS) {
+        td3_exec_runner *r = &cfg->exec_runners[cfg->exec_runner_count++];
+        copy_str(r->lang, sizeof(r->lang), lang);
+        r->argc = argc;
+        for (size_t k = 0; k < argc; ++k) copy_str(r->argv[k], 256u, argv[k]);
+    }
+}
+
 bool td3_config_load_str(td3_config *cfg, const char *toml, size_t len) {
     if (!cfg || !toml) return false;
     char section[64] = {0};
     bool in_commands = false;
+    bool in_corpora = false;
     int cur_cmd = -1;
+    int cur_corp = -1;
 
     size_t pos = 0;
     while (pos < len) {
@@ -345,7 +404,7 @@ bool td3_config_load_str(td3_config *cfg, const char *toml, size_t len) {
         trim_slice(&line, &line_len);
         if (line_len == 0) continue;
 
-        /* Array of tables: [[commands]] */
+        /* Array of tables: [[commands]], [[corpora]] */
         if (line_len >= 4u && line[0] == '[' && line[1] == '[' &&
             line[line_len - 1u] == ']' && line[line_len - 2u] == ']') {
             const char *name = line + 2;
@@ -353,6 +412,8 @@ bool td3_config_load_str(td3_config *cfg, const char *toml, size_t len) {
             trim_slice(&name, &nlen);
             if (nlen == 8u && memcmp(name, "commands", 8u) == 0) {
                 in_commands = true;
+                in_corpora = false;
+                cur_corp = -1;
                 copy_str(section, sizeof(section), "commands");
                 if (cfg->ext_command_count < TD3_CONFIG_MAX_EXT_COMMANDS) {
                     cur_cmd = (int)cfg->ext_command_count++;
@@ -361,9 +422,26 @@ bool td3_config_load_str(td3_config *cfg, const char *toml, size_t len) {
                 } else {
                     cur_cmd = -1;
                 }
-            } else {
+            } else if (nlen == 7u && memcmp(name, "corpora", 7u) == 0) {
+                in_corpora = true;
                 in_commands = false;
                 cur_cmd = -1;
+                copy_str(section, sizeof(section), "corpora");
+                if (cfg->corpus_count < TD3_CONFIG_MAX_CORPORA) {
+                    cur_corp = (int)cfg->corpus_count++;
+                    memset(&cfg->corpora[cur_corp], 0, sizeof(td3_corpus_cfg));
+                    cfg->corpora[cur_corp].enabled = true;
+                    cfg->corpora[cur_corp].max_chunk_chars = 1800u;
+                    cfg->corpora[cur_corp].chunk_overlap = 0u;
+                    cfg->corpora[cur_corp].allow_auto_run = false;
+                } else {
+                    cur_corp = -1;
+                }
+            } else {
+                in_commands = false;
+                in_corpora = false;
+                cur_cmd = -1;
+                cur_corp = -1;
                 section[0] = '\0';
             }
             continue;
@@ -378,7 +456,9 @@ bool td3_config_load_str(td3_config *cfg, const char *toml, size_t len) {
             memcpy(section, name, nlen);
             section[nlen] = '\0';
             in_commands = false;
+            in_corpora = false;
             cur_cmd = -1;
+            cur_corp = -1;
             continue;
         }
 
@@ -431,6 +511,12 @@ bool td3_config_load_str(td3_config *cfg, const char *toml, size_t len) {
                 copy_str(cfg->font_serif, sizeof(cfg->font_serif), sbuf);
             } else if (strcmp(kbuf, "font_mono") == 0 && parse_any_string(val, vlen, sbuf, sizeof(sbuf))) {
                 copy_str(cfg->font_mono, sizeof(cfg->font_mono), sbuf);
+            } else if (strcmp(kbuf, "code_header") == 0 && parse_toml_bool(val, vlen, &bval)) {
+                cfg->code_header = bval;
+            } else if (strcmp(kbuf, "code_visibility") == 0 && parse_any_string(val, vlen, sbuf, sizeof(sbuf))) {
+                if (str_eq_ci(sbuf, "hide_autorun")) copy_str(cfg->code_visibility, sizeof(cfg->code_visibility), "hide_autorun");
+                else if (str_eq_ci(sbuf, "results_only")) copy_str(cfg->code_visibility, sizeof(cfg->code_visibility), "results_only");
+                else copy_str(cfg->code_visibility, sizeof(cfg->code_visibility), "all");
             }
         } else if (strcmp(section, "links") == 0) {
             if (strcmp(kbuf, "open_external") == 0 && parse_toml_bool(val, vlen, &bval)) {
@@ -441,6 +527,41 @@ bool td3_config_load_str(td3_config *cfg, const char *toml, size_t len) {
                 char expanded[256];
                 td3_config_expand_tilde(sbuf, expanded, sizeof(expanded));
                 set_link_handler(cfg, kbuf, expanded);
+            }
+        } else if (strcmp(section, "exec") == 0) {
+            if (strcmp(kbuf, "enabled") == 0 && parse_toml_bool(val, vlen, &bval)) {
+                cfg->exec_enabled = bval;
+            } else if (strcmp(kbuf, "auto_run") == 0 && parse_any_string(val, vlen, sbuf, sizeof(sbuf))) {
+                if (str_eq_ci(sbuf, "on_open")) copy_str(cfg->exec_auto_run, sizeof(cfg->exec_auto_run), "on_open");
+                else copy_str(cfg->exec_auto_run, sizeof(cfg->exec_auto_run), "never");
+            } else if (strcmp(kbuf, "result_mode") == 0 && parse_any_string(val, vlen, sbuf, sizeof(sbuf))) {
+                if (str_eq_ci(sbuf, "volatile")) copy_str(cfg->exec_result_mode, sizeof(cfg->exec_result_mode), "volatile");
+                else copy_str(cfg->exec_result_mode, sizeof(cfg->exec_result_mode), "save");
+            } else if (strcmp(kbuf, "timeout_sec") == 0 && parse_toml_uint(val, vlen, &uval)) {
+                if (uval < 1u) uval = 1u;
+                if (uval > 300u) uval = 300u;
+                cfg->exec_timeout_sec = (uint32_t)uval;
+            } else if (strcmp(kbuf, "max_output_bytes") == 0 && parse_toml_uint(val, vlen, &uval)) {
+                if (uval >= 4096u && uval <= 16u * 1024u * 1024u) cfg->exec_max_output = (size_t)uval;
+            }
+        } else if (strcmp(section, "exec.runners") == 0) {
+            char tmp_argv[TD3_CONFIG_MAX_CMD_ARGS][256];
+            size_t ac = parse_string_array(val, vlen, tmp_argv, TD3_CONFIG_MAX_CMD_ARGS);
+            if (ac > 0) set_exec_runner(cfg, kbuf, tmp_argv, ac);
+        } else if (in_corpora && cur_corp >= 0) {
+            td3_corpus_cfg *cc = &cfg->corpora[cur_corp];
+            if (strcmp(kbuf, "name") == 0 && parse_any_string(val, vlen, sbuf, sizeof(sbuf))) {
+                copy_str(cc->name, sizeof(cc->name), sbuf);
+            } else if (strcmp(kbuf, "dir") == 0 && parse_any_string(val, vlen, sbuf, sizeof(sbuf))) {
+                td3_config_expand_tilde(sbuf, cc->dir, sizeof(cc->dir));
+            } else if (strcmp(kbuf, "enabled") == 0 && parse_toml_bool(val, vlen, &bval)) {
+                cc->enabled = bval;
+            } else if (strcmp(kbuf, "max_chunk_chars") == 0 && parse_toml_uint(val, vlen, &uval)) {
+                if (uval >= 256u && uval <= 32768u) cc->max_chunk_chars = (size_t)uval;
+            } else if (strcmp(kbuf, "chunk_overlap") == 0 && parse_toml_uint(val, vlen, &uval)) {
+                cc->chunk_overlap = (size_t)uval;
+            } else if (strcmp(kbuf, "allow_auto_run") == 0 && parse_toml_bool(val, vlen, &bval)) {
+                cc->allow_auto_run = bval;
             }
         } else if (in_commands && cur_cmd >= 0) {
             td3_ext_command *ec = &cfg->ext_commands[cur_cmd];
@@ -463,20 +584,31 @@ bool td3_config_load_file(td3_config *cfg, const char *path) {
     char expanded[1024];
     td3_config_expand_tilde(path, expanded, sizeof(expanded));
     FILE *f = fopen(expanded, "rb");
-    if (!f) return false;
+    if (!f) {
+        if (errno != ENOENT) td3_log_errno("config", "open", expanded);
+        return false;
+    }
     if (fseek(f, 0, SEEK_END) != 0) {
+        td3_log_errno("config", "fseek", expanded);
         fclose(f);
         return false;
     }
     long sz = ftell(f);
     if (sz < 0 || sz > 1024L * 1024L) {
+        td3_log_warn("config", "config file '%s' has invalid or excessive size (%ld bytes)", expanded, sz);
         fclose(f);
         return false;
     }
     rewind(f);
     char *buf = (char *)td3_alloc((size_t)sz + 1u);
     size_t got = (sz > 0) ? fread(buf, 1u, (size_t)sz, f) : 0u;
+    bool read_err = (sz > 0 && got != (size_t)sz && ferror(f) != 0);
     fclose(f);
+    if (read_err) {
+        td3_log_warn("config", "failed to read full config file '%s'", expanded);
+        td3_free(buf);
+        return false;
+    }
     buf[got] = '\0';
     copy_str(cfg->config_path, sizeof(cfg->config_path), expanded);
     bool ok = td3_config_load_str(cfg, buf, got);
@@ -489,6 +621,20 @@ const char *td3_config_find_link_handler(const td3_config *cfg, const char *sche
     for (size_t i = 0; i < cfg->link_handler_count; ++i) {
         if (str_eq_ci(cfg->link_handlers[i].scheme, scheme)) {
             return cfg->link_handlers[i].command;
+        }
+    }
+    return NULL;
+}
+
+const td3_exec_runner *td3_config_find_exec_runner(const td3_config *cfg, const char *lang) {
+    if (!cfg || !lang || !lang[0]) return NULL;
+    const char *norm = lang;
+    if (str_eq_ci(lang, "py")) norm = "python";
+    else if (str_eq_ci(lang, "sh") || str_eq_ci(lang, "zsh") || str_eq_ci(lang, "shell")) norm = "bash";
+    else if (str_eq_ci(lang, "mac")) norm = "maxima";
+    for (size_t i = 0; i < cfg->exec_runner_count; ++i) {
+        if (str_eq_ci(cfg->exec_runners[i].lang, norm)) {
+            return &cfg->exec_runners[i];
         }
     }
     return NULL;
@@ -532,14 +678,20 @@ bool td3_config_ensure_default_template(const char *template_path, bool filename
     }
 
     FILE *f = fopen(expanded, "wb");
-    if (!f) return false;
+    if (!f) {
+        td3_log_errno("config", "create template", expanded);
+        return false;
+    }
 
     const char *body = filename_is_h1
         ? "---\ncontext: {{rel-path}}\ncreation_date: {{timestamp}}\nuuid: {{uuid}}\n---\n\n"
         : "---\ncontext: {{rel-path}}\ncreation_date: {{timestamp}}\nuuid: {{uuid}}\n---\n\n# {{title}}\n\n";
     size_t blen = strlen(body);
     bool ok = (fwrite(body, 1u, blen, f) == blen);
+    if (ok && fflush(f) != 0) ok = false;
+    if (ok && fsync(fileno(f)) != 0) ok = false;
     if (fclose(f) != 0) ok = false;
+    if (!ok) td3_log_errno("config", "write template", expanded);
     return ok;
 }
 
@@ -564,13 +716,13 @@ static void write_toml_escaped_str(FILE *f, const char *s) {
     fputc('"', f);
 }
 
-bool td3_config_create_default_file(const td3_config *cfg) {
+static bool write_config_toml_internal(const td3_config *cfg, bool overwrite) {
     if (!cfg || !cfg->config_path[0]) return false;
     char expanded[1024];
     td3_config_expand_tilde(cfg->config_path, expanded, sizeof(expanded));
 
     struct stat st;
-    if (stat(expanded, &st) == 0) {
+    if (!overwrite && stat(expanded, &st) == 0) {
         return false; /* Already exists; never overwrite */
     }
 
@@ -585,10 +737,17 @@ bool td3_config_create_default_file(const td3_config *cfg) {
         }
     }
 
-    char tmp_path[1040];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.td3tmp", expanded);
+    char tmp_path[1088];
+    int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.td3tmp.%ld", expanded, (long)getpid());
+    if (wn <= 0 || (size_t)wn >= sizeof(tmp_path)) {
+        td3_log_err("config", "temp path too long for '%s'", expanded);
+        return false;
+    }
     FILE *f = fopen(tmp_path, "wb");
-    if (!f) return false;
+    if (!f) {
+        td3_log_errno("config", "open temp config", tmp_path);
+        return false;
+    }
 
     fputs("# td3 configuration\n", f);
     fputs("# CLI flags override values specified here.\n\n", f);
@@ -631,25 +790,118 @@ bool td3_config_create_default_file(const td3_config *cfg) {
     fputc('\n', f);
     fputs("font_mono = ", f);
     write_toml_escaped_str(f, cfg->font_mono[0] ? cfg->font_mono : "monospace");
-    fputs("\n\n", f);
+    fputc('\n', f);
+    fprintf(f, "code_header = %s\n", cfg->code_header ? "true" : "false");
+    fputs("code_visibility = ", f);
+    write_toml_escaped_str(f, cfg->code_visibility[0] ? cfg->code_visibility : "all");
+    fputs("   # \"all\" | \"hide_autorun\" | \"results_only\"\n\n", f);
 
     fputs("[links]\n", f);
     fprintf(f, "open_external = %s\n\n", cfg->open_external_links ? "true" : "false");
 
     fputs("[links.handlers]\n", f);
-    fputs("calibre = \"calibre\"\n\n", f);
+    if (cfg->link_handler_count > 0) {
+        for (size_t i = 0; i < cfg->link_handler_count; ++i) {
+            fprintf(f, "%s = ", cfg->link_handlers[i].scheme);
+            write_toml_escaped_str(f, cfg->link_handlers[i].command);
+            fputc('\n', f);
+        }
+    } else {
+        fputs("calibre = \"calibre\"\n", f);
+    }
+    fputc('\n', f);
 
-    fputs("# Optional external commands exposed in the Command Palette (F1 / Ctrl+Shift+P):\n", f);
-    fputs("# [[commands]]\n", f);
-    fputs("# id = \"knrs.check_file\"\n", f);
-    fputs("# title = \"knrs: Check Current Note\"\n", f);
-    fputs("# exec = [\"uv\", \"run\", \"--project\", \"~/Source/gith/domschl/knrs\", \"knrs\", \"check-wiki\", \"--file\", \"{{doc.path}}\"]\n", f);
-    fputs("# output = \"panel\"   # \"none\" | \"toast\" | \"panel\" | \"reload_doc\"\n", f);
+    fputs("[exec]\n", f);
+    fprintf(f, "enabled = %s\n", cfg->exec_enabled ? "true" : "false");
+    fputs("auto_run = ", f);
+    write_toml_escaped_str(f, cfg->exec_auto_run[0] ? cfg->exec_auto_run : "never");
+    fputc('\n', f);
+    fputs("result_mode = ", f);
+    write_toml_escaped_str(f, cfg->exec_result_mode[0] ? cfg->exec_result_mode : "save");
+    fputs("   # \"save\" | \"volatile\"\n", f);
+    fprintf(f, "timeout_sec = %u\n", (unsigned)cfg->exec_timeout_sec);
+    fprintf(f, "max_output_bytes = %zu\n\n", cfg->exec_max_output);
+
+    if (cfg->exec_runner_count > 0) {
+        fputs("[exec.runners]\n", f);
+        for (size_t i = 0; i < cfg->exec_runner_count; ++i) {
+            const td3_exec_runner *r = &cfg->exec_runners[i];
+            if (!r->lang[0] || r->argc == 0) continue;
+            fprintf(f, "%s = [", r->lang);
+            for (size_t k = 0; k < r->argc; ++k) {
+                if (k > 0) fputs(", ", f);
+                write_toml_escaped_str(f, r->argv[k]);
+            }
+            fputs("]\n", f);
+        }
+        fputc('\n', f);
+    }
+
+    if (cfg->corpus_count > 0) {
+        for (size_t i = 0; i < cfg->corpus_count; ++i) {
+            const td3_corpus_cfg *cc = &cfg->corpora[i];
+            fputs("[[corpora]]\n", f);
+            fputs("name = ", f);
+            write_toml_escaped_str(f, cc->name);
+            fputc('\n', f);
+            fputs("dir = ", f);
+            write_toml_escaped_str(f, cc->dir);
+            fputc('\n', f);
+            fprintf(f, "enabled = %s\n", cc->enabled ? "true" : "false");
+            fprintf(f, "max_chunk_chars = %zu\n", cc->max_chunk_chars);
+            fprintf(f, "chunk_overlap = %zu\n", cc->chunk_overlap);
+            fprintf(f, "allow_auto_run = %s\n\n", cc->allow_auto_run ? "true" : "false");
+        }
+    } else {
+        fputs("# Optional multi-root corpora (overrides [corpus] when uncommented):\n", f);
+        fputs("# [[corpora]]\n", f);
+        fputs("# name = \"Wiki\"\n", f);
+        fputs("# dir = \"~/Wiki\"\n", f);
+        fputs("# enabled = true\n", f);
+        fputs("# max_chunk_chars = 1800\n", f);
+        fputs("# chunk_overlap = 0\n", f);
+        fputs("# allow_auto_run = true\n\n", f);
+    }
+
+    for (size_t i = 0; i < cfg->ext_command_count; ++i) {
+        const td3_ext_command *ec = &cfg->ext_commands[i];
+        fputs("[[commands]]\n", f);
+        fputs("id = ", f); write_toml_escaped_str(f, ec->id); fputc('\n', f);
+        fputs("title = ", f); write_toml_escaped_str(f, ec->title); fputc('\n', f);
+        fputs("exec = [", f);
+        for (size_t k = 0; k < ec->argc; ++k) {
+            if (k > 0) fputs(", ", f);
+            write_toml_escaped_str(f, ec->argv[k]);
+        }
+        fputs("]\n", f);
+        fputs("output = ", f); write_toml_escaped_str(f, ec->output); fputs("\n\n", f);
+    }
+
+    if (cfg->ext_command_count == 0) {
+        fputs("# Optional external commands exposed in the Command Palette (F1 / Ctrl+Shift+P):\n", f);
+        fputs("# [[commands]]\n", f);
+        fputs("# id = \"knrs.check_file\"\n", f);
+        fputs("# title = \"knrs: Check Current Note\"\n", f);
+        fputs("# exec = [\"uv\", \"run\", \"--project\", \"~/Source/gith/domschl/knrs\", \"knrs\", \"check-wiki\", \"--file\", \"{{doc.path}}\"]\n", f);
+        fputs("# output = \"panel\"   # \"none\" | \"toast\" | \"panel\" | \"reload_doc\"\n", f);
+    }
 
     bool ok = (ferror(f) == 0);
-    if (fclose(f) != 0) ok = false;
+    if (ok && fflush(f) != 0) {
+        td3_log_errno("config", "fflush", tmp_path);
+        ok = false;
+    }
+    if (ok && fsync(fileno(f)) != 0) {
+        td3_log_errno("config", "fsync", tmp_path);
+        ok = false;
+    }
+    if (fclose(f) != 0) {
+        td3_log_errno("config", "fclose", tmp_path);
+        ok = false;
+    }
     if (ok) {
         if (rename(tmp_path, expanded) != 0) {
+            td3_log_errno("config", "rename config", expanded);
             remove(tmp_path);
             ok = false;
         }
@@ -657,4 +909,12 @@ bool td3_config_create_default_file(const td3_config *cfg) {
         remove(tmp_path);
     }
     return ok;
+}
+
+bool td3_config_create_default_file(const td3_config *cfg) {
+    return write_config_toml_internal(cfg, false);
+}
+
+bool td3_config_save_file(const td3_config *cfg) {
+    return write_config_toml_internal(cfg, true);
 }

@@ -189,9 +189,13 @@ static void emit_chunk_range(
     uint32_t start,
     uint32_t end,
     size_t max_chunk_chars,
+    size_t chunk_overlap,
     size_t *io_chunk_idx
 ) {
     if (end < start) return;
+    if (chunk_overlap > max_chunk_chars / 2u) {
+        chunk_overlap = max_chunk_chars / 2u;
+    }
     if (end == start) {
         td3_chunk_node cn;
         memset(&cn, 0, sizeof(cn));
@@ -233,16 +237,27 @@ static void emit_chunk_range(
         cn.chunk_hash = td3_fnv1a_64(src + cur, s_end - cur);
         extract_heading_label(&corpus->arena, src, cur, s_end, fallback_title, &cn.heading);
         push_node(corpus, &cn);
-        cur = s_end;
+        if (s_end >= end || chunk_overlap == 0u) {
+            cur = s_end;
+        } else {
+            uint32_t ov = (uint32_t)chunk_overlap;
+            uint32_t next_cur = (s_end > cur + ov) ? (s_end - ov) : (cur + 1u);
+            next_cur = utf8_backup(src, cur + 1u, next_cur);
+            if (next_cur <= cur) next_cur = s_end;
+            cur = next_cur;
+        }
     }
 }
 
 static void ingest_file(
     td3_corpus *corpus,
+    uint16_t corpus_id,
     const char *full_path,
     const char *rel_path,
+    const char *hash_key_rel,
     int64_t mtime,
     size_t max_chunk_chars,
+    size_t chunk_overlap,
     td3_arena *scratch
 ) {
     size_t len = 0;
@@ -254,9 +269,10 @@ static void ingest_file(
 
     td3_doc_entry entry;
     memset(&entry, 0, sizeof(entry));
+    entry.corpus_id = corpus_id;
     entry.path = arena_strdup(&corpus->arena, full_path);
     entry.rel_path = arena_strdup(&corpus->arena, rel_path);
-    entry.rel_path_hash = td3_fnv1a_64(entry.rel_path, strlen(entry.rel_path));
+    entry.rel_path_hash = td3_fnv1a_64(hash_key_rel, strlen(hash_key_rel));
     entry.content_hash = td3_fnv1a_64(src, len);
     entry.mtime = mtime;
 
@@ -288,7 +304,8 @@ static void ingest_file(
     size_t chunk_idx = 0;
 
     if (!doc->first_block) {
-        emit_chunk_range(corpus, doc_idx, entry.title, src, body_start, (uint32_t)len, max_chunk_chars, &chunk_idx);
+        emit_chunk_range(corpus, doc_idx, entry.title, src, body_start, (uint32_t)len,
+                         max_chunk_chars, chunk_overlap, &chunk_idx);
     } else {
         uint32_t c_start = doc->first_block->byte_start;
         uint32_t c_end = doc->first_block->byte_end;
@@ -306,7 +323,8 @@ static void ingest_file(
                 }
             }
             if (split_here) {
-                emit_chunk_range(corpus, doc_idx, entry.title, src, c_start, c_end, max_chunk_chars, &chunk_idx);
+                emit_chunk_range(corpus, doc_idx, entry.title, src, c_start, c_end,
+                                 max_chunk_chars, chunk_overlap, &chunk_idx);
                 c_start = b->byte_start;
                 c_end = b->byte_end;
             } else {
@@ -316,7 +334,8 @@ static void ingest_file(
             }
         }
         if (has_content) {
-            emit_chunk_range(corpus, doc_idx, entry.title, src, c_start, c_end, max_chunk_chars, &chunk_idx);
+            emit_chunk_range(corpus, doc_idx, entry.title, src, c_start, c_end,
+                             max_chunk_chars, chunk_overlap, &chunk_idx);
         }
     }
 
@@ -327,10 +346,14 @@ static void ingest_file(
 
 static void scan_dir_rec(
     td3_corpus *corpus,
+    uint16_t corpus_id,
+    const char *root_name,
+    bool qualify_hash,
     const char *dir_path,
     const char *rel_prefix,
     size_t max_docs,
     size_t max_chunk_chars,
+    size_t chunk_overlap,
     int depth,
     td3_arena *scratch
 ) {
@@ -361,9 +384,20 @@ static void scan_dir_rec(
         struct stat st;
         if (stat(full_path, &st) == 0) {
             if (S_ISDIR(st.st_mode)) {
-                scan_dir_rec(corpus, full_path, rel_path, max_docs, max_chunk_chars, depth + 1, scratch);
+                scan_dir_rec(corpus, corpus_id, root_name, qualify_hash, full_path, rel_path,
+                             max_docs, max_chunk_chars, chunk_overlap, depth + 1, scratch);
             } else if (S_ISREG(st.st_mode) && has_md_ext(name)) {
-                ingest_file(corpus, full_path, rel_path, (int64_t)st.st_mtime, max_chunk_chars, scratch);
+                if (qualify_hash && root_name && root_name[0]) {
+                    size_t hk_len = strlen(root_name) + 1u + strlen(rel_path) + 1u;
+                    char *hk = (char *)td3_alloc(hk_len);
+                    snprintf(hk, hk_len, "%s/%s", root_name, rel_path);
+                    ingest_file(corpus, corpus_id, full_path, rel_path, hk,
+                                (int64_t)st.st_mtime, max_chunk_chars, chunk_overlap, scratch);
+                    td3_free(hk);
+                } else {
+                    ingest_file(corpus, corpus_id, full_path, rel_path, rel_path,
+                                (int64_t)st.st_mtime, max_chunk_chars, chunk_overlap, scratch);
+                }
             }
         }
 
@@ -374,18 +408,45 @@ static void scan_dir_rec(
     closedir(d);
 }
 
-td3_corpus *td3_corpus_scan(const char *root_dir, size_t max_docs, size_t max_chunk_chars) {
-    if (!root_dir || !root_dir[0]) return NULL;
-    if (max_chunk_chars == 0) max_chunk_chars = TD3_DEFAULT_CHUNK_CHARS;
+td3_corpus *td3_corpus_scan_multi(const td3_corpus_root *roots, size_t root_count, size_t max_docs) {
+    if (!roots || root_count == 0) return NULL;
+    if (root_count > TD3_MAX_CORPUS_ROOTS) root_count = TD3_MAX_CORPUS_ROOTS;
+
+    size_t enabled_count = 0;
+    const char *first_dir = NULL;
+    for (size_t r = 0; r < root_count; ++r) {
+        if (roots[r].enabled && roots[r].root_dir[0]) {
+            if (!first_dir) first_dir = roots[r].root_dir;
+            enabled_count++;
+        }
+    }
+    if (enabled_count == 0 || !first_dir) return NULL;
 
     td3_corpus *corpus = (td3_corpus *)td3_calloc(1, sizeof(*corpus));
     td3_arena_init(&corpus->arena, 256u * 1024u);
-    corpus->root_dir = arena_strdup(&corpus->arena, root_dir);
+    corpus->root_dir = arena_strdup(&corpus->arena, first_dir);
+    bool qualify = (enabled_count > 1u);
 
     td3_arena scratch;
     td3_arena_init(&scratch, 128u * 1024u);
 
-    scan_dir_rec(corpus, root_dir, "", max_docs, max_chunk_chars, 0, &scratch);
+    for (size_t r = 0; r < root_count; ++r) {
+        if (!roots[r].enabled || !roots[r].root_dir[0]) continue;
+        uint16_t cid = (uint16_t)corpus->root_count;
+        corpus->roots[corpus->root_count] = roots[r];
+        if (!corpus->roots[corpus->root_count].name[0]) {
+            const char *base = strrchr(roots[r].root_dir, '/');
+            base = base ? (base + 1) : roots[r].root_dir;
+            snprintf(corpus->roots[corpus->root_count].name, sizeof(corpus->roots[0].name), "%.63s", base);
+        }
+        size_t mcc = roots[r].max_chunk_chars ? roots[r].max_chunk_chars : TD3_DEFAULT_CHUNK_CHARS;
+        corpus->roots[corpus->root_count].max_chunk_chars = mcc;
+        corpus->root_count++;
+
+        scan_dir_rec(corpus, cid, corpus->roots[cid].name, qualify,
+                     corpus->roots[cid].root_dir, "", max_docs, mcc,
+                     corpus->roots[cid].chunk_overlap, 0, &scratch);
+    }
     td3_arena_destroy(&scratch);
 
     /* Build wikilink lookup maps */
@@ -409,6 +470,37 @@ td3_corpus *td3_corpus_scan(const char *root_dir, size_t max_docs, size_t max_ch
 
     td3_corpus_build_backlinks(corpus);
     return corpus;
+}
+
+td3_corpus *td3_corpus_scan(const char *root_dir, size_t max_docs, size_t max_chunk_chars) {
+    if (!root_dir || !root_dir[0]) return NULL;
+    td3_corpus_root r;
+    memset(&r, 0, sizeof(r));
+    snprintf(r.name, sizeof(r.name), "root");
+    snprintf(r.root_dir, sizeof(r.root_dir), "%s", root_dir);
+    r.max_chunk_chars = max_chunk_chars ? max_chunk_chars : TD3_DEFAULT_CHUNK_CHARS;
+    r.chunk_overlap = 0u;
+    r.enabled = true;
+    r.allow_auto_run = false;
+    return td3_corpus_scan_multi(&r, 1u, max_docs);
+}
+
+const char *td3_corpus_doc_root(const td3_corpus *corpus, int64_t doc_idx) {
+    if (!corpus || doc_idx < 0 || (size_t)doc_idx >= corpus->doc_count) return NULL;
+    uint16_t cid = corpus->docs[doc_idx].corpus_id;
+    if (cid < corpus->root_count && corpus->roots[cid].root_dir[0]) {
+        return corpus->roots[cid].root_dir;
+    }
+    return corpus->root_dir;
+}
+
+bool td3_corpus_doc_allow_autorun(const td3_corpus *corpus, int64_t doc_idx) {
+    if (!corpus || doc_idx < 0 || (size_t)doc_idx >= corpus->doc_count) return false;
+    uint16_t cid = corpus->docs[doc_idx].corpus_id;
+    if (cid < corpus->root_count) {
+        return corpus->roots[cid].allow_auto_run;
+    }
+    return false;
 }
 
 static char *arena_dup_slice(td3_arena *arena, const char *s, size_t len);
@@ -1590,6 +1682,19 @@ td3_file_tree *td3_file_tree_build(const td3_corpus *corpus) {
         size_t pos = 0;
         int32_t parent = -1;
         uint32_t depth = 0;
+
+        if (corpus->root_count > 1u && corpus->docs[d].corpus_id < corpus->root_count) {
+            const char *rn = corpus->roots[corpus->docs[d].corpus_id].name;
+            size_t rnl = strlen(rn);
+            if (rnl > 0) {
+                int32_t rdir = tree_find_child_dir(tree, -1, rn, rnl);
+                if (rdir < 0) {
+                    rdir = tree_add_node(tree, rn, rnl, rn, rnl, true, -1, -1, 0u);
+                }
+                parent = rdir;
+                depth = 1u;
+            }
+        }
 
         while (pos < rlen) {
             const char *slash = strchr(rp + pos, '/');

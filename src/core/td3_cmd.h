@@ -1,6 +1,8 @@
 #ifndef TD3_CMD_H
 #define TD3_CMD_H
 
+#include "core/td3_config.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -31,6 +33,14 @@ typedef enum td3_cmd_action {
     TD3_ACT_GLOBAL_RELAYOUT,
     TD3_ACT_RELOAD_CONFIG,
     TD3_ACT_OPEN_CONFIG,
+    TD3_ACT_EDIT_CONFIG,
+    TD3_ACT_SHOW_HELP,
+    TD3_ACT_SHOW_SETTINGS,
+    TD3_ACT_CYCLE_CODE_VIS,
+    TD3_ACT_RUN_CODE_BLOCK,
+    TD3_ACT_CORPUS_ADD,
+    TD3_ACT_CORPUS_TOGGLE,
+    TD3_ACT_CORPUS_REMOVE,
     TD3_ACT_EXTERNAL
 } td3_cmd_action;
 
@@ -74,6 +84,17 @@ bool td3_wikilink_ac_extract(
     const char **out_prefix,
     size_t *out_prefix_len,
     bool *out_has_closing
+);
+
+/* Dynamically generated Markdown documentation overlays (caller frees with td3_free()). */
+char *td3_generate_help_markdown(
+    const td3_cmd_registry *reg,
+    const td3_config *cfg,
+    size_t *out_len
+);
+char *td3_generate_settings_markdown(
+    const td3_config *cfg,
+    size_t *out_len
 );
 
 #endif /* TD3_CMD_H */

@@ -7,6 +7,8 @@
 /* Tracked heap allocator with magic canary checks */
 void *td3_alloc(size_t size);
 void *td3_calloc(size_t count, size_t elem_size);
+void *td3_try_alloc(size_t size);
+void *td3_try_calloc(size_t count, size_t elem_size);
 void *td3_realloc(void *ptr, size_t new_size);
 void  td3_free(void *ptr);
 

@@ -116,6 +116,50 @@ static uint32_t find_mem_type(VkPhysicalDevice pd, uint32_t type_filter, VkMemor
     return UINT32_MAX;
 }
 
+static bool alloc_image_mem_with_fallback(
+    td3_vulkan *vk,
+    VkImage image,
+    VkDeviceMemory *out_mem,
+    VkResult *out_res
+) {
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(vk->device, image, &mr);
+
+    VkResult last_res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    uint32_t dev_idx = find_mem_type(vk->phys_dev, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (dev_idx != UINT32_MAX) {
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mr.size,
+            .memoryTypeIndex = dev_idx,
+        };
+        last_res = vkAllocateMemory(vk->device, &mai, NULL, out_mem);
+        if (last_res == VK_SUCCESS) {
+            return true;
+        }
+    }
+
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(vk->phys_dev, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+        if (i == dev_idx || !(mr.memoryTypeBits & (1u << i))) {
+            continue;
+        }
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mr.size,
+            .memoryTypeIndex = i,
+        };
+        last_res = vkAllocateMemory(vk->device, &mai, NULL, out_mem);
+        if (last_res == VK_SUCCESS) {
+            return true;
+        }
+    }
+
+    if (out_res) *out_res = last_res;
+    return false;
+}
+
 static bool create_buffer(
     td3_vulkan *vk,
     VkDeviceSize size,
@@ -221,6 +265,26 @@ static bool create_instance(td3_vulkan *vk) {
         VK_KHR_SURFACE_EXTENSION_NAME,
         VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME,
     };
+    const char *val_layer = "VK_LAYER_KHRONOS_validation";
+    const char *layers[1] = {val_layer};
+    uint32_t layer_count = 0;
+    const char *env_val = getenv("TD3_VK_VALIDATION");
+    if (env_val && strcmp(env_val, "1") == 0) {
+        uint32_t lc = 0;
+        if (vkEnumerateInstanceLayerProperties(&lc, NULL) == VK_SUCCESS && lc > 0) {
+            VkLayerProperties *lp = (VkLayerProperties *)td3_alloc(lc * sizeof(*lp));
+            if (vkEnumerateInstanceLayerProperties(&lc, lp) == VK_SUCCESS) {
+                for (uint32_t i = 0; i < lc; ++i) {
+                    if (strcmp(lp[i].layerName, val_layer) == 0) {
+                        layer_count = 1;
+                        fprintf(stderr, "td3_vk: enabling %s\n", val_layer);
+                        break;
+                    }
+                }
+            }
+            td3_free(lp);
+        }
+    }
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "td3",
@@ -232,10 +296,17 @@ static bool create_instance(td3_vulkan *vk) {
     VkInstanceCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &app,
+        .enabledLayerCount = layer_count,
+        .ppEnabledLayerNames = (layer_count > 0) ? layers : NULL,
         .enabledExtensionCount = 2,
         .ppEnabledExtensionNames = exts,
     };
-    return vkCreateInstance(&ici, NULL, &vk->instance) == VK_SUCCESS;
+    VkResult res = vkCreateInstance(&ici, NULL, &vk->instance);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: vkCreateInstance failed (%d)\n", (int)res);
+        return false;
+    }
+    return true;
 }
 
 static bool pick_device(td3_vulkan *vk) {
@@ -343,24 +414,23 @@ static bool create_depth_resources(td3_vulkan *vk) {
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
-    if (vkCreateImage(vk->device, &ici, NULL, &vk->depth_image) != VK_SUCCESS) {
+    VkResult res = vkCreateImage(vk->device, &ici, NULL, &vk->depth_image);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: depth vkCreateImage failed (%d) for %ux%u\n",
+                (int)res, vk->swap_extent.width, vk->swap_extent.height);
         return false;
     }
-    VkMemoryRequirements mr;
-    vkGetImageMemoryRequirements(vk->device, vk->depth_image, &mr);
-    uint32_t mem_idx = find_mem_type(vk->phys_dev, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (mem_idx == UINT32_MAX) {
+    if (!alloc_image_mem_with_fallback(vk, vk->depth_image, &vk->depth_mem, &res)) {
+        fprintf(stderr, "td3_vk: depth vkAllocateMemory failed (%d) for %ux%u\n",
+                (int)res, vk->swap_extent.width, vk->swap_extent.height);
         return false;
     }
-    VkMemoryAllocateInfo mai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = mr.size,
-        .memoryTypeIndex = mem_idx,
-    };
-    if (vkAllocateMemory(vk->device, &mai, NULL, &vk->depth_mem) != VK_SUCCESS) {
+    res = vkBindImageMemory(vk->device, vk->depth_image, vk->depth_mem, 0);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: depth vkBindImageMemory failed (%d) for %ux%u\n",
+                (int)res, vk->swap_extent.width, vk->swap_extent.height);
         return false;
     }
-    vkBindImageMemory(vk->device, vk->depth_image, vk->depth_mem, 0);
 
     VkImageViewCreateInfo ivci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -375,7 +445,13 @@ static bool create_depth_resources(td3_vulkan *vk) {
             .layerCount = 1,
         },
     };
-    return vkCreateImageView(vk->device, &ivci, NULL, &vk->depth_view) == VK_SUCCESS;
+    res = vkCreateImageView(vk->device, &ivci, NULL, &vk->depth_view);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: depth vkCreateImageView failed (%d) for %ux%u\n",
+                (int)res, vk->swap_extent.width, vk->swap_extent.height);
+        return false;
+    }
+    return true;
 }
 
 static void destroy_swapchain_attachments(td3_vulkan *vk) {
@@ -487,6 +563,10 @@ static bool create_swapchain_and_fbs(td3_vulkan *vk, uint32_t fb_w, uint32_t fb_
     if (old_sc) {
         vkDestroySwapchainKHR(vk->device, old_sc, NULL);
     }
+    if (sc_res == VK_ERROR_OUT_OF_DEVICE_MEMORY && old_sc != VK_NULL_HANDLE) {
+        sci.oldSwapchain = VK_NULL_HANDLE;
+        sc_res = vkCreateSwapchainKHR(vk->device, &sci, NULL, &vk->swapchain);
+    }
     if (sc_res != VK_SUCCESS) {
         fprintf(stderr, "td3_vk: vkCreateSwapchainKHR failed (%d) for %ux%u\n",
                 (int)sc_res, extent.width, extent.height);
@@ -496,10 +576,20 @@ static bool create_swapchain_and_fbs(td3_vulkan *vk, uint32_t fb_w, uint32_t fb_
     vk->swap_format = chosen.format;
     vk->swap_extent = extent;
 
-    vkGetSwapchainImagesKHR(vk->device, vk->swapchain, &vk->swap_image_count, NULL);
+    VkResult img_res = vkGetSwapchainImagesKHR(vk->device, vk->swapchain, &vk->swap_image_count, NULL);
+    if (img_res != VK_SUCCESS || vk->swap_image_count == 0) {
+        fprintf(stderr, "td3_vk: vkGetSwapchainImagesKHR failed (%d, count=%u)\n",
+                (int)img_res, vk->swap_image_count);
+        return false;
+    }
     vk->swap_images = (VkImage *)td3_alloc(vk->swap_image_count * sizeof(*vk->swap_images));
     vk->swap_views = (VkImageView *)td3_calloc(vk->swap_image_count, sizeof(*vk->swap_views));
-    vkGetSwapchainImagesKHR(vk->device, vk->swapchain, &vk->swap_image_count, vk->swap_images);
+    img_res = vkGetSwapchainImagesKHR(vk->device, vk->swapchain, &vk->swap_image_count, vk->swap_images);
+    if (img_res != VK_SUCCESS || vk->swap_image_count == 0) {
+        fprintf(stderr, "td3_vk: vkGetSwapchainImagesKHR failed (%d, count=%u)\n",
+                (int)img_res, vk->swap_image_count);
+        return false;
+    }
 
     for (uint32_t i = 0; i < vk->swap_image_count; ++i) {
         VkImageViewCreateInfo ivci = {
@@ -515,7 +605,10 @@ static bool create_swapchain_and_fbs(td3_vulkan *vk, uint32_t fb_w, uint32_t fb_
                 .layerCount = 1,
             },
         };
-        if (vkCreateImageView(vk->device, &ivci, NULL, &vk->swap_views[i]) != VK_SUCCESS) {
+        VkResult iv_res = vkCreateImageView(vk->device, &ivci, NULL, &vk->swap_views[i]);
+        if (iv_res != VK_SUCCESS) {
+            fprintf(stderr, "td3_vk: vkCreateImageView[%u/%u] failed (%d)\n",
+                    i, vk->swap_image_count, (int)iv_res);
             return false;
         }
     }
@@ -537,7 +630,11 @@ static bool create_swapchain_and_fbs(td3_vulkan *vk, uint32_t fb_w, uint32_t fb_
                 .height = vk->swap_extent.height,
                 .layers = 1,
             };
-            if (vkCreateFramebuffer(vk->device, &fci, NULL, &vk->framebuffers[i]) != VK_SUCCESS) {
+            VkResult fb_res = vkCreateFramebuffer(vk->device, &fci, NULL, &vk->framebuffers[i]);
+            if (fb_res != VK_SUCCESS) {
+                fprintf(stderr, "td3_vk: vkCreateFramebuffer[%u/%u] failed (%d) for %ux%u\n",
+                        i, vk->swap_image_count, (int)fb_res,
+                        vk->swap_extent.width, vk->swap_extent.height);
                 return false;
             }
         }
@@ -614,18 +711,15 @@ static bool create_atlas_texture(td3_vulkan *vk, uint32_t atlas_size) {
     if (vkCreateImage(vk->device, &ici, NULL, &vk->atlas_image) != VK_SUCCESS) {
         return false;
     }
-    VkMemoryRequirements mr;
-    vkGetImageMemoryRequirements(vk->device, vk->atlas_image, &mr);
-    uint32_t mem_idx = find_mem_type(vk->phys_dev, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    VkMemoryAllocateInfo mai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = mr.size,
-        .memoryTypeIndex = mem_idx,
-    };
-    if (vkAllocateMemory(vk->device, &mai, NULL, &vk->atlas_mem) != VK_SUCCESS) {
+    VkResult atlas_res = VK_SUCCESS;
+    if (!alloc_image_mem_with_fallback(vk, vk->atlas_image, &vk->atlas_mem, &atlas_res)) {
         return false;
     }
-    vkBindImageMemory(vk->device, vk->atlas_image, vk->atlas_mem, 0);
+    VkResult bind_res = vkBindImageMemory(vk->device, vk->atlas_image, vk->atlas_mem, 0);
+    if (bind_res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: atlas vkBindImageMemory failed (%d)\n", (int)bind_res);
+        return false;
+    }
 
     VkImageViewCreateInfo ivci = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -670,13 +764,24 @@ static bool upload_atlas(td3_vulkan *vk, td3_font_atlas *atlas) {
         .commandBufferCount = 1,
     };
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    vkAllocateCommandBuffers(vk->device, &cbai, &cmd);
+    VkResult res = vkAllocateCommandBuffers(vk->device, &cbai, &cmd);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: upload_atlas vkAllocateCommandBuffers failed (%d)\n", (int)res);
+        destroy_buffer(vk, &staging);
+        return false;
+    }
 
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    vkBeginCommandBuffer(cmd, &bi);
+    res = vkBeginCommandBuffer(cmd, &bi);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: upload_atlas vkBeginCommandBuffer failed (%d)\n", (int)res);
+        vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
+        destroy_buffer(vk, &staging);
+        return false;
+    }
 
     VkImageMemoryBarrier to_dst = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -713,20 +818,35 @@ static bool upload_atlas(td3_vulkan *vk, td3_font_atlas *atlas) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          0, 0, NULL, 0, NULL, 1, &to_read);
 
-    vkEndCommandBuffer(cmd);
+    res = vkEndCommandBuffer(cmd);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: upload_atlas vkEndCommandBuffer failed (%d)\n", (int)res);
+        vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
+        destroy_buffer(vk, &staging);
+        return false;
+    }
 
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
         .pCommandBuffers = &cmd,
     };
-    vkQueueSubmit(vk->graphics_queue, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(vk->graphics_queue);
+    res = vkQueueSubmit(vk->graphics_queue, 1, &si, VK_NULL_HANDLE);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: upload_atlas vkQueueSubmit failed (%d)\n", (int)res);
+        vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
+        destroy_buffer(vk, &staging);
+        return false;
+    }
+    res = vkQueueWaitIdle(vk->graphics_queue);
+    if (res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: upload_atlas vkQueueWaitIdle failed (%d)\n", (int)res);
+    }
 
     vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
     destroy_buffer(vk, &staging);
     td3_font_atlas_clear_dirty(atlas);
-    return true;
+    return res == VK_SUCCESS;
 }
 
 static void destroy_tex_slot(td3_vulkan *vk, td3_vk_tex_slot *s) {
@@ -809,15 +929,8 @@ static VkDescriptorSet get_or_load_image_ds(td3_vulkan *vk, const char *path) {
         slot->failed = true;
         return VK_NULL_HANDLE;
     }
-    VkMemoryRequirements mr;
-    vkGetImageMemoryRequirements(vk->device, slot->image, &mr);
-    uint32_t mt = find_mem_type(vk->phys_dev, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    VkMemoryAllocateInfo mai = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-        .allocationSize = mr.size,
-        .memoryTypeIndex = mt,
-    };
-    if (mt == UINT32_MAX || vkAllocateMemory(vk->device, &mai, NULL, &slot->mem) != VK_SUCCESS ||
+    VkResult img_mem_res = VK_SUCCESS;
+    if (!alloc_image_mem_with_fallback(vk, slot->image, &slot->mem, &img_mem_res) ||
         vkBindImageMemory(vk->device, slot->image, slot->mem, 0) != VK_SUCCESS) {
         destroy_buffer(vk, &staging);
         destroy_tex_slot(vk, slot);
@@ -850,12 +963,31 @@ static VkDescriptorSet get_or_load_image_ds(td3_vulkan *vk, const char *path) {
         .commandBufferCount = 1,
     };
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    vkAllocateCommandBuffers(vk->device, &cbai, &cmd);
+    VkResult ires = vkAllocateCommandBuffers(vk->device, &cbai, &cmd);
+    if (ires != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: image upload vkAllocateCommandBuffers failed (%d)\n", (int)ires);
+        destroy_buffer(vk, &staging);
+        destroy_tex_slot(vk, slot);
+        slot->occupied = true;
+        slot->failed = true;
+        snprintf(slot->path, sizeof(slot->path), "%s", path);
+        return VK_NULL_HANDLE;
+    }
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
-    vkBeginCommandBuffer(cmd, &bi);
+    ires = vkBeginCommandBuffer(cmd, &bi);
+    if (ires != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: image upload vkBeginCommandBuffer failed (%d)\n", (int)ires);
+        vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
+        destroy_buffer(vk, &staging);
+        destroy_tex_slot(vk, slot);
+        slot->occupied = true;
+        slot->failed = true;
+        snprintf(slot->path, sizeof(slot->path), "%s", path);
+        return VK_NULL_HANDLE;
+    }
 
     VkImageMemoryBarrier to_dst = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -892,16 +1024,36 @@ static VkDescriptorSet get_or_load_image_ds(td3_vulkan *vk, const char *path) {
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          0, 0, NULL, 0, NULL, 1, &to_read);
 
-    vkEndCommandBuffer(cmd);
+    ires = vkEndCommandBuffer(cmd);
+    if (ires != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: image upload vkEndCommandBuffer failed (%d)\n", (int)ires);
+        vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
+        destroy_buffer(vk, &staging);
+        destroy_tex_slot(vk, slot);
+        slot->occupied = true;
+        slot->failed = true;
+        snprintf(slot->path, sizeof(slot->path), "%s", path);
+        return VK_NULL_HANDLE;
+    }
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
         .pCommandBuffers = &cmd,
     };
-    vkQueueSubmit(vk->graphics_queue, 1, &si, VK_NULL_HANDLE);
-    vkQueueWaitIdle(vk->graphics_queue);
+    ires = vkQueueSubmit(vk->graphics_queue, 1, &si, VK_NULL_HANDLE);
+    if (ires == VK_SUCCESS) {
+        ires = vkQueueWaitIdle(vk->graphics_queue);
+    }
     vkFreeCommandBuffers(vk->device, vk->cmd_pool, 1, &cmd);
     destroy_buffer(vk, &staging);
+    if (ires != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: image upload submit/wait failed (%d)\n", (int)ires);
+        destroy_tex_slot(vk, slot);
+        slot->occupied = true;
+        slot->failed = true;
+        snprintf(slot->path, sizeof(slot->path), "%s", path);
+        return VK_NULL_HANDLE;
+    }
 
     VkDescriptorImageInfo dii = {
         .sampler = vk->atlas_sampler,
@@ -1402,7 +1554,11 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
     }
 
     uint32_t fi = vk->frame_idx;
-    vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
+    VkResult wf_res = vkWaitForFences(vk->device, 1, &vk->in_flight[fi], VK_TRUE, UINT64_MAX);
+    if (wf_res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: vkWaitForFences failed (%d)\n", (int)wf_res);
+        return false;
+    }
 
     if (td3_font_atlas_dirty(atlas)) {
         vkDeviceWaitIdle(vk->device);
@@ -1422,7 +1578,11 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
         return false;
     }
 
-    vkResetFences(vk->device, 1, &vk->in_flight[fi]);
+    VkResult rf_res = vkResetFences(vk->device, 1, &vk->in_flight[fi]);
+    if (rf_res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: vkResetFences failed (%d)\n", (int)rf_res);
+        return false;
+    }
 
     /* Upload dynamic vertex buffers */
     size_t line_n = frame->line_vert_count < TD3_MAX_LINE_VERTS ? frame->line_vert_count : TD3_MAX_LINE_VERTS;
@@ -1486,9 +1646,17 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
     }
 
     VkCommandBuffer cmd = vk->cmd_bufs[fi];
-    vkResetCommandBuffer(cmd, 0);
+    VkResult cb_res = vkResetCommandBuffer(cmd, 0);
+    if (cb_res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: vkResetCommandBuffer failed (%d)\n", (int)cb_res);
+        return false;
+    }
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    vkBeginCommandBuffer(cmd, &bi);
+    cb_res = vkBeginCommandBuffer(cmd, &bi);
+    if (cb_res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: vkBeginCommandBuffer failed (%d)\n", (int)cb_res);
+        return false;
+    }
 
     VkClearValue clears[2];
     clears[0].color = (VkClearColorValue){{0.055f, 0.065f, 0.085f, 1.0f}};
@@ -1621,7 +1789,11 @@ bool td3_vk_render_frame(td3_vulkan *vk, td3_wayland *wl, td3_font_atlas *atlas,
     }
 
     vkCmdEndRenderPass(cmd);
-    vkEndCommandBuffer(cmd);
+    VkResult end_res = vkEndCommandBuffer(cmd);
+    if (end_res != VK_SUCCESS) {
+        fprintf(stderr, "td3_vk: vkEndCommandBuffer failed (%d)\n", (int)end_res);
+        return false;
+    }
 
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si = {

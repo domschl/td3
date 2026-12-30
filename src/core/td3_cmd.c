@@ -1,6 +1,9 @@
 #include "core/td3_cmd.h"
+#include "core/td3_mem.h"
+#include "core/td3_version.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -160,6 +163,14 @@ void td3_cmd_registry_register_builtins(td3_cmd_registry *reg) {
     add_builtin(reg, "cloud.relayout","Cloud",  "Global UMAP Re-layout",   "",             TD3_WHEN_CLOUD_MODE,                              TD3_ACT_GLOBAL_RELAYOUT);
     add_builtin(reg, "sys.cfg_reload","System", "Reload Config",           "",             TD3_WHEN_ALWAYS,                                  TD3_ACT_RELOAD_CONFIG);
     add_builtin(reg, "sys.cfg_open",  "System", "Open Config File",        "",             TD3_WHEN_ALWAYS,                                  TD3_ACT_OPEN_CONFIG);
+    add_builtin(reg, "sys.cfg_edit",  "Settings","Edit config.toml In-App","",             TD3_WHEN_ALWAYS,                                  TD3_ACT_EDIT_CONFIG);
+    add_builtin(reg, "sys.settings",  "Settings","View Effective Configuration","",        TD3_WHEN_ALWAYS,                                  TD3_ACT_SHOW_SETTINGS);
+    add_builtin(reg, "help.shortcuts","Help",   "Keyboard Shortcuts & Guide","?",          TD3_WHEN_ALWAYS,                                  TD3_ACT_SHOW_HELP);
+    add_builtin(reg, "view.code_vis", "View",   "Cycle Code Visibility",    "",            TD3_WHEN_ALWAYS,                                  TD3_ACT_CYCLE_CODE_VIS);
+    add_builtin(reg, "code.run",      "Code",   "Run Code Block at Cursor", "Ctrl+Enter",  TD3_WHEN_EDIT_MODE,                               TD3_ACT_RUN_CODE_BLOCK);
+    add_builtin(reg, "corpus.add",    "Corpus", "Add Indexed Directory",    "",            TD3_WHEN_ALWAYS,                                  TD3_ACT_CORPUS_ADD);
+    add_builtin(reg, "corpus.toggle", "Corpus", "Toggle Corpus Enabled",    "",            TD3_WHEN_CLOUD_MODE,                              TD3_ACT_CORPUS_TOGGLE);
+    add_builtin(reg, "corpus.remove", "Corpus", "Remove Indexed Directory", "",            TD3_WHEN_CLOUD_MODE,                              TD3_ACT_CORPUS_REMOVE);
 }
 
 typedef struct cmd_match {
@@ -252,4 +263,170 @@ bool td3_wikilink_ac_extract(
         i--;
     }
     return false;
+}
+
+typedef struct str_buf {
+    char *data;
+    size_t len;
+    size_t cap;
+} str_buf;
+
+static void sb_appendf(str_buf *sb, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need < 0) {
+        va_end(ap2);
+        return;
+    }
+    size_t req = sb->len + (size_t)need + 1u;
+    if (req > sb->cap) {
+        size_t ncap = sb->cap ? sb->cap * 2u : 1024u;
+        while (ncap < req) ncap *= 2u;
+        sb->data = (char *)td3_realloc(sb->data, ncap);
+        sb->cap = ncap;
+    }
+    (void)vsnprintf(sb->data + sb->len, (size_t)need + 1u, fmt, ap2);
+    sb->len += (size_t)need;
+    va_end(ap2);
+}
+
+char *td3_generate_help_markdown(
+    const td3_cmd_registry *reg,
+    const td3_config *cfg,
+    size_t *out_len
+) {
+    str_buf sb = {0};
+    sb_appendf(&sb, "# td3 Help & Keyboard Shortcuts\n\n");
+    sb_appendf(&sb, "Version: `%s`\n\n", td3_version_full());
+
+    sb_appendf(&sb, "## 3D Navigation\n\n");
+    sb_appendf(&sb, "| Input | Action |\n| :--- | :--- |\n");
+    sb_appendf(&sb, "| `WASD` + `R` / `F` | Move camera (`Shift` to boost) |\n");
+    sb_appendf(&sb, "| `Q` / `E` | Turn camera left / right |\n");
+    sb_appendf(&sb, "| `Z` / `C` / `X` | Roll left / right / level horizon |\n");
+    sb_appendf(&sb, "| Mouse drag / Scroll | Look / Zoom (or scroll Locked doc) |\n");
+    sb_appendf(&sb, "| `L` | Toggle 3D region captions |\n");
+    sb_appendf(&sb, "| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset font size |\n");
+    sb_appendf(&sb, "| `Ctrl+Shift+P` / `F1` | Open Command Palette |\n");
+    sb_appendf(&sb, "| `?` | Open this Help overlay |\n");
+    sb_appendf(&sb, "| `Esc` | Close overlay / exit edit / unlock / pull back / quit |\n\n");
+
+    sb_appendf(&sb, "## Focus, Reading & Search\n\n");
+    sb_appendf(&sb, "| Input | Action |\n| :--- | :--- |\n");
+    sb_appendf(&sb, "| `Space` | Toggle Focus Dome mode |\n");
+    sb_appendf(&sb, "| `Alt` + `WASD` / Arrows | Select neighbor on Focus sphere |\n");
+    sb_appendf(&sb, "| `Enter` / Double-click | Center / lock document for reading |\n");
+    sb_appendf(&sb, "| Click `[[wikilink]]` | Jump to linked note (`Backspace` goes back) |\n");
+    sb_appendf(&sb, "| Click external link | Open via `[links.handlers]` or `xdg-open` |\n");
+    sb_appendf(&sb, "| `/` | Search corpus & filter sidebar |\n");
+    sb_appendf(&sb, "| `Tab` | Toggle file sidebar (or 2D/3D in single-file mode) |\n\n");
+
+    sb_appendf(&sb, "## Editing & File Operations\n\n");
+    sb_appendf(&sb, "| Input | Action |\n| :--- | :--- |\n");
+    sb_appendf(&sb, "| `i` / Click text (Locked) | Enter Live-Preview edit mode |\n");
+    sb_appendf(&sb, "| `Ctrl+S` | Save atomically & re-embed in background |\n");
+    sb_appendf(&sb, "| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |\n");
+    sb_appendf(&sb, "| `[[` (in edit mode) | Open wikilink auto-complete |\n");
+    sb_appendf(&sb, "| `Ctrl+N` / `Ctrl+Shift+N` | New note / New folder |\n");
+    sb_appendf(&sb, "| `F2` / `Delete` | Rename (updates explicit wikilinks) / Move to Trash |\n\n");
+
+    if (reg && reg->count > 0) {
+        sb_appendf(&sb, "## All Registered Commands\n\n");
+        sb_appendf(&sb, "| Category | Command | Shortcut |\n| :--- | :--- | :--- |\n");
+        for (size_t i = 0; i < reg->count; ++i) {
+            const td3_cmd_entry *e = &reg->entries[i];
+            sb_appendf(&sb, "| %s | %s | `%s` |\n",
+                       e->category[0] ? e->category : "Cmd",
+                       e->title,
+                       e->shortcut[0] ? e->shortcut : "-");
+        }
+        sb_appendf(&sb, "\n");
+    }
+
+    if (cfg && cfg->config_path[0]) {
+        sb_appendf(&sb, "Config file: `%s`\n", cfg->config_path);
+    }
+
+    if (out_len) *out_len = sb.len;
+    return sb.data;
+}
+
+char *td3_generate_settings_markdown(
+    const td3_config *cfg,
+    size_t *out_len
+) {
+    str_buf sb = {0};
+    sb_appendf(&sb, "# td3 Effective Configuration\n\n");
+    sb_appendf(&sb, "Version: `%s`\n\n", td3_version_full());
+    if (!cfg) {
+        sb_appendf(&sb, "(no configuration loaded)\n");
+        if (out_len) *out_len = sb.len;
+        return sb.data;
+    }
+
+    sb_appendf(&sb, "Config path: `%s`\n\n", cfg->config_path[0] ? cfg->config_path : "(none)");
+    sb_appendf(&sb, "Tip: Open the Command Palette (`F1` / `Ctrl+Shift+P`) and run **Settings: Edit config.toml In-App** to edit and live-reload.\n\n");
+
+    sb_appendf(&sb, "## Core Settings\n\n");
+    sb_appendf(&sb, "| Section | Key | Value |\n| :--- | :--- | :--- |\n");
+    sb_appendf(&sb, "| `[corpus]` | `dir` | `%s` |\n", cfg->corpus_dir[0] ? cfg->corpus_dir : "(unset)");
+    sb_appendf(&sb, "| `[corpus]` | `max_chunk_chars` | `%zu` |\n", cfg->max_chunk_chars);
+    sb_appendf(&sb, "| `[embed]` | `url` | `http://%s:%u` |\n", cfg->embed_host, (unsigned)cfg->embed_port);
+    sb_appendf(&sb, "| `[embed]` | `model` | `%s` |\n", cfg->embed_model);
+    sb_appendf(&sb, "| `[embed]` | `mock` | `%s` |\n", cfg->embed_mock ? "true" : "false");
+    sb_appendf(&sb, "| `[document]` | `template` | `%s` |\n", cfg->template_path[0] ? cfg->template_path : "(none)");
+    sb_appendf(&sb, "| `[document]` | `filename_is_h1` | `%s` |\n", cfg->filename_is_h1 ? "true" : "false");
+    sb_appendf(&sb, "| `[document]` | `font_size` | `%u` |\n", (unsigned)cfg->font_size);
+    sb_appendf(&sb, "| `[document]` | `font_serif` | `%s` |\n", cfg->font_serif);
+    sb_appendf(&sb, "| `[document]` | `font_mono` | `%s` |\n", cfg->font_mono);
+    sb_appendf(&sb, "| `[document]` | `code_header` | `%s` |\n", cfg->code_header ? "true" : "false");
+    sb_appendf(&sb, "| `[document]` | `code_visibility` | `%s` |\n", cfg->code_visibility);
+    sb_appendf(&sb, "| `[links]` | `open_external` | `%s` |\n", cfg->open_external_links ? "true" : "false");
+    sb_appendf(&sb, "| `[exec]` | `enabled` | `%s` |\n", cfg->exec_enabled ? "true" : "false");
+    sb_appendf(&sb, "| `[exec]` | `auto_run` | `%s` |\n", cfg->exec_auto_run);
+    sb_appendf(&sb, "| `[exec]` | `result_mode` | `%s` |\n", cfg->exec_result_mode);
+    sb_appendf(&sb, "| `[exec]` | `timeout_sec` | `%u` |\n\n", (unsigned)cfg->exec_timeout_sec);
+
+    if (cfg->corpus_count > 0) {
+        sb_appendf(&sb, "## Corpora (`[[corpora]]`)\n\n");
+        sb_appendf(&sb, "| Name | Dir | Enabled | Chunk / Overlap | Auto-run |\n| :--- | :--- | :--- | :--- | :--- |\n");
+        for (size_t i = 0; i < cfg->corpus_count; ++i) {
+            const td3_corpus_cfg *cc = &cfg->corpora[i];
+            sb_appendf(&sb, "| %s | `%s` | `%s` | `%zu / %zu` | `%s` |\n",
+                       cc->name, cc->dir,
+                       cc->enabled ? "true" : "false",
+                       cc->max_chunk_chars, cc->chunk_overlap,
+                       cc->allow_auto_run ? "true" : "false");
+        }
+        sb_appendf(&sb, "\n");
+    }
+
+    if (cfg->link_handler_count > 0) {
+        sb_appendf(&sb, "## Link Handlers (`[links.handlers]`)\n\n");
+        sb_appendf(&sb, "| Scheme | Command |\n| :--- | :--- |\n");
+        for (size_t i = 0; i < cfg->link_handler_count; ++i) {
+            sb_appendf(&sb, "| `%s://` | `%s` |\n",
+                       cfg->link_handlers[i].scheme,
+                       cfg->link_handlers[i].command);
+        }
+        sb_appendf(&sb, "\n");
+    }
+
+    if (cfg->ext_command_count > 0) {
+        sb_appendf(&sb, "## External Commands (`[[commands]]`)\n\n");
+        sb_appendf(&sb, "| ID | Title | Output |\n| :--- | :--- | :--- |\n");
+        for (size_t i = 0; i < cfg->ext_command_count; ++i) {
+            sb_appendf(&sb, "| `%s` | %s | `%s` |\n",
+                       cfg->ext_commands[i].id,
+                       cfg->ext_commands[i].title,
+                       cfg->ext_commands[i].output);
+        }
+        sb_appendf(&sb, "\n");
+    }
+
+    if (out_len) *out_len = sb.len;
+    return sb.data;
 }

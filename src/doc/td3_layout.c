@@ -1,4 +1,6 @@
 #include "doc/td3_layout.h"
+#include "doc/td3_exec.h"
+#include "doc/td3_highlight.h"
 #include "doc/td3_image.h"
 
 #include <ctype.h>
@@ -1041,6 +1043,182 @@ static td3_box *wrap_flow(flow_list *fl, float max_width, float line_gap, td3_ar
     return vb;
 }
 
+static td3_vec4 hl_tok_color(td3_hl_tok tok) {
+    switch (tok) {
+        case TD3_TOK_COMMENT: return (td3_vec4){0.50f, 0.57f, 0.65f, 1.0f};
+        case TD3_TOK_STRING:  return (td3_vec4){0.62f, 0.84f, 0.56f, 1.0f};
+        case TD3_TOK_NUMBER:  return (td3_vec4){0.94f, 0.72f, 0.44f, 1.0f};
+        case TD3_TOK_KEYWORD: return (td3_vec4){0.78f, 0.58f, 0.96f, 1.0f};
+        case TD3_TOK_TYPE:    return (td3_vec4){0.46f, 0.78f, 0.95f, 1.0f};
+        case TD3_TOK_PUNCT:   return (td3_vec4){0.70f, 0.76f, 0.84f, 1.0f};
+        default:              return COL_CODE;
+    }
+}
+
+static td3_box *make_code_fence_box(
+    const td3_block *blk,
+    const td3_font_set *fonts,
+    float max_width,
+    bool show_header,
+    uint32_t fence_idx,
+    td3_arena *arena
+) {
+    td3_box *vb = new_box(arena, TD3_BOX_VBOX);
+    vb->has_bg = true;
+    vb->bg_color = blk->is_exec_result ? (td3_vec4){0.08f, 0.13f, 0.12f, 0.94f} : COL_CODE_BG;
+    vb->bg_pad_x = 12.0f;
+    vb->bg_pad_y = 8.0f;
+    vb->has_source = true;
+    vb->byte_start = blk->byte_start;
+    vb->byte_end = blk->byte_end;
+
+    td3_fence_exec_opts fo;
+    (void)td3_exec_parse_fence_info(blk->info, blk->info_len, &fo);
+
+    td3_box *tail = NULL;
+    float y = 0.0f;
+    float max_w = 0.0f;
+
+    /* Compact header bar: language/flags + clickable [Run] pill (or "output" for results) */
+    if (show_header && (blk->is_exec_result || blk->info_len > 0)) {
+        td3_box *hdr = new_box(arena, TD3_BOX_HBOX);
+        td3_box *htail = NULL;
+        float hdr_h = 16.0f;
+        float hdr_d = 4.0f;
+
+        if (blk->is_exec_result) {
+            const char *olbl = "output";
+            td3_box *lb = make_glyph_run(arena, fonts, TD3_FONT_SCRIPT, olbl, strlen(olbl),
+                                         (td3_vec4){0.42f, 0.82f, 0.68f, 0.92f}, false, 0u, 0u);
+            lb->x = 0.0f;
+            lb->y = 0.0f;
+            if (lb->height > hdr_h) hdr_h = lb->height;
+            if (lb->depth > hdr_d) hdr_d = lb->depth;
+            box_add_child(hdr, &htail, lb);
+        } else {
+            char info_buf[128];
+            size_t il = blk->info_len < sizeof(info_buf) - 1u ? blk->info_len : sizeof(info_buf) - 1u;
+            memcpy(info_buf, blk->info, il);
+            info_buf[il] = '\0';
+            td3_box *lb = make_glyph_run(arena, fonts, TD3_FONT_SCRIPT, info_buf, il,
+                                         (td3_vec4){0.58f, 0.68f, 0.82f, 0.92f}, false, 0u, 0u);
+            lb->x = 0.0f;
+            lb->y = 0.0f;
+            if (lb->width > max_w) max_w = lb->width;
+            if (lb->height > hdr_h) hdr_h = lb->height;
+            if (lb->depth > hdr_d) hdr_d = lb->depth;
+            box_add_child(hdr, &htail, lb);
+
+            if (fo.runnable) {
+                char idx_str[16];
+                snprintf(idx_str, sizeof(idx_str), "%u", (unsigned)fence_idx);
+                char *idx_copy = (char *)td3_arena_alloc(arena, strlen(idx_str) + 1u, 1u);
+                memcpy(idx_copy, idx_str, strlen(idx_str) + 1u);
+                const char *rlbl = "[Run]";
+                td3_box *rb = make_glyph_run(arena, fonts, TD3_FONT_SCRIPT, rlbl, strlen(rlbl),
+                                             (td3_vec4){0.50f, 0.88f, 0.70f, 1.0f}, false, 0u, 0u);
+                float rx = max_width - 28.0f - rb->width;
+                if (rx < lb->width + 18.0f) rx = lb->width + 18.0f;
+                rb->x = rx;
+                rb->y = 0.0f;
+                rb->link_kind = TD3_LINK_RUN_BLOCK;
+                rb->link_target = idx_copy;
+                if (rx + rb->width > max_w) max_w = rx + rb->width;
+                if (rb->height > hdr_h) hdr_h = rb->height;
+                if (rb->depth > hdr_d) hdr_d = rb->depth;
+                box_add_child(hdr, &htail, rb);
+            }
+        }
+        hdr->x = 0.0f;
+        hdr->y = y;
+        hdr->width = max_w;
+        hdr->height = hdr_h;
+        hdr->depth = hdr_d;
+        y += hdr_h + hdr_d + 6.0f;
+        box_add_child(vb, &tail, hdr);
+    }
+
+    const char *s = blk->text ? blk->text : "";
+    size_t len = blk->text_len;
+    size_t pos = 0;
+    td3_hl_lang lang = blk->is_exec_result ? TD3_HL_NONE : td3_hl_detect_lang(blk->info, blk->info_len);
+    td3_hl_state hl_st = {0, 0};
+    td3_hl_span hl_spans[128];
+
+    while (pos < len) {
+        size_t le = pos;
+        while (le < len && s[le] != '\n') le++;
+        size_t line_len = le - pos;
+        if (line_len > 0 && s[pos + line_len - 1u] == '\r') line_len--;
+        size_t sc = (lang != TD3_HL_NONE && line_len > 0)
+            ? td3_hl_scan_line(lang, s + pos, line_len, &hl_st, hl_spans, 128u)
+            : 0u;
+        if (sc > 1u || (sc == 1u && hl_spans[0].kind != TD3_TOK_PLAIN)) {
+            td3_box *hb = new_box(arena, TD3_BOX_HBOX);
+            hb->has_source = true;
+            hb->byte_start = blk->content_start + (uint32_t)pos;
+            hb->byte_end = blk->content_start + (uint32_t)(pos + line_len);
+            td3_box *htail = NULL;
+            float lx = 0.0f;
+            float max_h = 0.0f;
+            float max_d = 0.0f;
+            for (size_t si = 0; si < sc; ++si) {
+                uint32_t a = hl_spans[si].start;
+                uint32_t b = hl_spans[si].end;
+                if (b <= a || b > line_len) continue;
+                td3_box *run = make_glyph_run(arena, fonts, TD3_FONT_MONO,
+                                              s + pos + a, b - a,
+                                              hl_tok_color(hl_spans[si].kind), true,
+                                              blk->content_start + (uint32_t)pos + a,
+                                              blk->content_start + (uint32_t)pos + b);
+                run->x = lx;
+                run->y = 0.0f;
+                lx += run->width;
+                if (run->height > max_h) max_h = run->height;
+                if (run->depth > max_d) max_d = run->depth;
+                box_add_child(hb, &htail, run);
+            }
+            hb->x = 0.0f;
+            hb->y = y;
+            hb->width = lx;
+            hb->height = max_h > 0.0f ? max_h : 16.0f;
+            hb->depth = max_d;
+            y += hb->height + hb->depth + 4.0f;
+            if (lx > max_w) max_w = lx;
+            box_add_child(vb, &tail, hb);
+        } else {
+            td3_vec4 col = blk->is_exec_result ? (td3_vec4){0.80f, 0.94f, 0.88f, 1.0f} : COL_CODE;
+            td3_box *run = make_glyph_run(arena, fonts, TD3_FONT_MONO, s + pos, line_len, col, true,
+                                          blk->content_start + (uint32_t)pos,
+                                          blk->content_start + (uint32_t)(pos + line_len));
+            run->x = 0.0f;
+            run->y = y;
+            y += run->height + run->depth + 4.0f;
+            if (run->width > max_w) max_w = run->width;
+            box_add_child(vb, &tail, run);
+        }
+        pos = (le < len) ? le + 1u : len;
+    }
+
+    float total_h = y > 0.0f ? y : 24.0f;
+    /* Left accent bar: cool-blue for source code, teal/green for exec results */
+    td3_box *accent = new_box(arena, TD3_BOX_RULE);
+    accent->x = -vb->bg_pad_x;
+    accent->y = -vb->bg_pad_y;
+    accent->width = 3.0f;
+    accent->height = total_h + vb->bg_pad_y * 2.0f;
+    accent->depth = 0.0f;
+    accent->color = blk->is_exec_result
+        ? (td3_vec4){0.30f, 0.80f, 0.65f, 0.95f}
+        : (td3_vec4){0.38f, 0.58f, 0.92f, 0.90f};
+    box_add_child(vb, &tail, accent);
+
+    vb->width = max_w > max_width - 24.0f ? max_w : max_width - 24.0f;
+    vb->height = total_h;
+    vb->depth = 0.0f;
+    return vb;
+}
+
 static td3_box *layout_block(
     const td3_block *blk,
     const td3_font_set *fonts,
@@ -1068,42 +1246,8 @@ static td3_box *layout_block(
             vb->byte_end = blk->byte_end;
             return vb;
         }
-        case TD3_BLK_CODE_FENCE: {
-            td3_box *vb = new_box(arena, TD3_BOX_VBOX);
-            vb->has_bg = true;
-            vb->bg_color = COL_CODE_BG;
-            vb->bg_pad_x = 10.0f;
-            vb->bg_pad_y = 8.0f;
-            vb->has_source = true;
-            vb->byte_start = blk->byte_start;
-            vb->byte_end = blk->byte_end;
-
-            td3_box *tail = NULL;
-            float y = 0.0f;
-            const char *s = blk->text ? blk->text : "";
-            size_t len = blk->text_len;
-            size_t pos = 0;
-            float max_w = 0.0f;
-            while (pos < len) {
-                size_t le = pos;
-                while (le < len && s[le] != '\n') le++;
-                size_t line_len = le - pos;
-                if (line_len > 0 && s[pos + line_len - 1u] == '\r') line_len--;
-                td3_box *run = make_glyph_run(arena, fonts, TD3_FONT_MONO, s + pos, line_len, COL_CODE, true,
-                                              blk->content_start + (uint32_t)pos,
-                                              blk->content_start + (uint32_t)(pos + line_len));
-                run->x = 0.0f;
-                run->y = y;
-                y += run->height + run->depth + 4.0f;
-                if (run->width > max_w) max_w = run->width;
-                box_add_child(vb, &tail, run);
-                pos = (le < len) ? le + 1u : len;
-            }
-            vb->width = max_w > max_width - 20.0f ? max_w : max_width - 20.0f;
-            vb->height = y > 0.0f ? y : 24.0f;
-            vb->depth = 0.0f;
-            return vb;
-        }
+        case TD3_BLK_CODE_FENCE:
+            return make_code_fence_box(blk, fonts, max_width, false, 0u, arena);
         case TD3_BLK_MATH_DISPLAY: {
             td3_box *mb = td3_layout_math(blk->math, fonts, true, COL_MATH, arena);
             td3_box *wrap = new_box(arena, TD3_BOX_VBOX);
@@ -1669,10 +1813,40 @@ td3_box *td3_layout_document_with_opts(
             box_add_child(root, &tail, hb);
         }
 
+        uint32_t fence_idx = 0;
+        const bool show_hdr = opts ? opts->code_header : true;
+        const td3_code_vis cvis = opts ? opts->code_visibility : TD3_CODE_VIS_ALL;
         for (const td3_block *blk = doc->first_block; blk; blk = blk->next) {
+            if (blk->kind == TD3_BLK_CODE_FENCE) {
+                uint32_t cur_fi = fence_idx++;
+                if (!blk->is_exec_result) {
+                    td3_fence_exec_opts fo;
+                    (void)td3_exec_parse_fence_info(blk->info, blk->info_len, &fo);
+                    bool hide = fo.force_hide ||
+                                (cvis == TD3_CODE_VIS_HIDE_AUTORUN && fo.autorun && !fo.force_show) ||
+                                (cvis == TD3_CODE_VIS_RESULTS_ONLY && fo.runnable && !fo.force_show);
+                    if (hide) continue;
+                }
+                td3_box *b = make_code_fence_box(blk, fonts, max_width, show_hdr, cur_fi, arena);
+                b->x = 0.0f;
+                b->y = y;
+                y += b->height + b->depth + 14.0f;
+                box_add_child(root, &tail, b);
+                continue;
+            }
             td3_box *b = layout_block(blk, fonts, max_width, base_dir, root_dir, arena);
             b->x = 0.0f;
             b->y = y;
+            if (blk->is_exec_result && cvis == TD3_CODE_VIS_ALL) {
+                td3_box *bar = new_box(arena, TD3_BOX_RULE);
+                bar->x = -12.0f;
+                bar->y = y;
+                bar->width = 3.0f;
+                bar->height = b->height + b->depth;
+                bar->depth = 0.0f;
+                bar->color = (td3_vec4){0.30f, 0.80f, 0.65f, 0.85f};
+                box_add_child(root, &tail, bar);
+            }
             y += b->height + b->depth + 14.0f;
             box_add_child(root, &tail, b);
         }

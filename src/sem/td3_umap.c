@@ -1,5 +1,6 @@
 #include "sem/td3_umap.h"
 
+#include "core/td3_log.h"
 #include "core/td3_mem.h"
 
 #include <math.h>
@@ -204,6 +205,7 @@ bool td3_umap_fit_3d(
     const size_t num_threads = (n >= 256u) ? 4u : 1u;
     if (num_threads > 1u) {
         pthread_t threads[4];
+        bool started[4] = {false, false, false, false};
         knn_task tasks[4];
         size_t chunk = (n + num_threads - 1u) / num_threads;
         for (size_t t = 0; t < num_threads; ++t) {
@@ -216,10 +218,17 @@ bool td3_umap_fit_3d(
             if (tasks[t].end > n) tasks[t].end = n;
             tasks[t].knn_idx = knn_idx;
             tasks[t].knn_dist = knn_dist;
-            pthread_create(&threads[t], NULL, knn_worker, &tasks[t]);
+            if (pthread_create(&threads[t], NULL, knn_worker, &tasks[t]) == 0) {
+                started[t] = true;
+            } else {
+                td3_log_warn("umap", "pthread_create failed for worker %zu; running inline", t);
+                knn_worker(&tasks[t]);
+            }
         }
         for (size_t t = 0; t < num_threads; ++t) {
-            pthread_join(threads[t], NULL);
+            if (started[t]) {
+                pthread_join(threads[t], NULL);
+            }
         }
     } else {
         knn_task task = {embeddings, n, dim, k, 0, n, knn_idx, knn_dist};

@@ -10,7 +10,9 @@ A minimal-dependency C11 native Linux **Wayland + Vulkan** viewer, Live-Preview 
 - **Phase 3 (Done):** In-3D line-level Live-Preview Markdown editor (UTF-8, undo/redo, selection, Wayland clipboard, XKB Compose + `text-input-v3` IME, click-to-cursor, atomic `Ctrl+S` save) and new note (`Ctrl+N`) / folder (`Ctrl+Shift+N`) creation with optional frontmatter template.
 - **Phase 4 (Done):** Differential (incremental) UMAP placement on startup and live background re-embedding on `Ctrl+S` save with smooth 3D glide, Focus Dome neighbor updates, and cache/sidebar/wikilink refresh.
 - **UX Step 2 (Done):** TOML config (`~/.config/td3/config.toml`) with first-run default creation and auto-created `template.md`, implicit filename-as-H1 display, configurable/zoomable font size, external link dispatch with hover preview, Command Palette (`Ctrl+Shift+P` / `F1`), `[[wikilink]]` auto-complete, Rename (with automatic AST-based rewriting of explicit title wikilinks), Move (with YAML `context:` update), Delete to XDG Trash, and Tier-1 declarative external `[[commands]]`. See [plan/ux_step_2.md](plan/ux_step_2.md).
-- **Phase 5 / UX Step 3 (Planned):** Multi-root corpus indexing & per-corpus chunk overlap, Tier-2 interactive NDJSON sidecar protocol, optional in-process embedding backend (`llama.cpp`/`ggml`), multi-document 3D workspaces.
+- **UX Step 3 (Done):** Zero-dependency lexical syntax highlighting for fenced code blocks, dynamic `help.md` (`?`) and `settings.md` overlays plus in-app syntax-highlighted `config.toml` editor, stateless executable code blocks (`Ctrl+Enter` / `[Run]` badge, built-in `python`/`bash`/`maxima` runners, opt-in `:autorun`, `:save` vs. `:volatile` results, `code_header` & `code_visibility` modes), and multi-root `[[corpora]]` with per-corpus `chunk_overlap` and `allow_auto_run`. See [plan/ux_step_3.md](plan/ux_step_3.md).
+- **Hardening & Polish (Done):** Centralized `td3_log` error reporting, `SIGPIPE` immunity, `FD_CLOEXEC` & `EINTR`-safe subprocesses, checked `pthread_create()`, `fflush()`/`fsync()` atomic I/O with `EXDEV` Trash/move fallback, `td3_try_alloc()` + 64M-pixel image budget, Vulkan OOM fallback & unchecked-call checks (`TD3_VK_VALIDATION=1`), cache `fstat()`/`isfinite()` validation, parser recursion bounds, Release `-D_FORTIFY_SOURCE=2 -fstack-protector-strong`, negative tests, auto-incremented version/build number (`--version`), and severity-styled floating toast notifications. See [plan/hardening.md](plan/hardening.md).
+- **Phase 5 / UX Step 4 (Planned):** Tier-2 interactive NDJSON sidecar protocol, optional in-process embedding backend (`llama.cpp`/`ggml`), multi-document 3D workspaces, standalone fuzz harnesses, and `src/main.c` modularization.
 
 ## Dependencies
 
@@ -43,7 +45,7 @@ Single document (or built-in showcase when no file is given):
 3D semantic document cloud:
 
 ```sh
-./build/debug-asan/td3 [--config ~/.config/td3/config.toml] --dir ~/Wiki [--template ~/.config/td3/template.md] [--max-docs N] [--mock-embed] [--relayout] [--host H] [--port P] [--model M]
+./build/debug-asan/td3 [--version | -V] [--config ~/.config/td3/config.toml] --dir ~/Wiki [--template ~/.config/td3/template.md] [--max-docs N] [--mock-embed] [--relayout] [--host H] [--port P] [--model M]
 ```
 
 ### Configuration (`~/.config/td3/config.toml`)
@@ -53,8 +55,10 @@ On first start without an existing config file (and when `--config` is not expli
 Supported sections:
 
 - `[corpus]` — `dir`, `max_chunk_chars`
+- `[[corpora]]` — optional multi-root corpora (`name`, `dir`, `enabled`, `max_chunk_chars`, `chunk_overlap`, `allow_auto_run`); overrides `[corpus]` when configured
 - `[embed]` — `url` (or `host`/`port`), `model`, `mock`
-- `[document]` — `template`, `filename_is_h1`, `font_size` (`12..48`), `font_serif`, `font_mono`
+- `[document]` — `template`, `filename_is_h1`, `font_size` (`12..48`), `font_serif`, `font_mono`, `code_header`, `code_visibility` (`"all" | "hide_autorun" | "results_only"`)
+- `[exec]` & `[exec.runners]` — `enabled`, `auto_run` (`"never" | "on_open"`), `result_mode` (`"save" | "volatile"`), `timeout_sec`, `max_output_bytes`, and built-in runners (`python`, `bash`, `maxima`). Code-fence flags: `:run`, `:autorun`, `:save`, `:volatile`, `:hide`, `:show`, `:format=text|markdown|table`
 - `[links]` & `[links.handlers]` — `open_external`, per-scheme overrides (e.g., `calibre = "calibre"`)
 - `[[commands]]` — Tier-1 external commands (`id`, `title`, `exec`, `output = "none" | "toast" | "panel" | "reload_doc"`) with `{{doc.path}}`, `{{doc.rel_path}}`, `{{doc.title}}`, `{{doc.uuid}}`, and `{{corpus.root}}` placeholders. Corpus-local commands can also live in `<corpus_root>/.td3/commands.toml`.
 
@@ -87,6 +91,8 @@ Camera control keys use physical keycodes (layout-independent across QWERTY/QWER
 | `L` | Toggle 3D region captions |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Increase / decrease / reset document font size |
 | `Ctrl+Shift+P` / `F1` | Open Command Palette (built-in & external `[[commands]]`) |
+| `?` | Open dynamic Help & Shortcuts overlay (includes version/build number) |
+| `Ctrl+Enter` / click `[Run]` | Execute fenced code block (`:run` / configured runner) |
 | `Esc` | Exit edit / close panel or palette / clear search / unlock / exit Focus / pull back / quit |
 
 ### Focus, Reading & Search
